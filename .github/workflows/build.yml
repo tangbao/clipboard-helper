@@ -88,6 +88,10 @@ jobs:
       - name: Run unit tests
         run: swift test --parallel
 
+      # Every scenario once against the release build, contents only.
+      - name: Benchmark smoke test
+        run: make bench-smoke
+
       - name: Rename binary
         run: |
           cp .build/universal/ClipboardHelper clipboard-helper-macos
@@ -130,6 +134,21 @@ jobs:
       # green runs but surfaces test_lite assertion text when a case fails.
       - name: Run unit tests
         run: ctest --test-dir build --build-config Release --output-on-failure
+
+      # Prints a comparison with the pull request's base. Shared runners are too
+      # noisy to fail a build on timings, so this never gates.
+      - name: Benchmark against the base branch
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --depth 1 origin $env:BASE_SHA
+          git worktree add "$env:RUNNER_TEMP/base" $env:BASE_SHA
+          pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP/base/windows/build.ps1" -Config Release
+          ./build/Release/helper_bench.exe --helper build/Release/leviathan-clipboard-helper.exe `
+            --baseline "$env:RUNNER_TEMP/base/windows/build/Release/leviathan-clipboard-helper.exe"
 
       - name: Rename binary
         run: |
@@ -219,6 +238,24 @@ jobs:
       # real Ubuntu VM so these are first-class tests, not mocks.
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
+
+      # Prints a comparison with the pull request's base. Shared runners are too
+      # noisy to fail a build on timings, so this never gates.
+      - name: Benchmark against the base branch
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CC: clang
+          CXX: clang++
+        run: |
+          git fetch --depth 1 origin "$BASE_SHA"
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          cmake -S . -B build-base -DCMAKE_BUILD_TYPE=Release -DCH_BUILD_TESTS=OFF \
+            -DCH_BENCH_SOURCE_DIR="$RUNNER_TEMP/base/linux/src"
+          cmake --build build-base --target helper_bench -j
+          ./build/helper_bench --baseline build-base/helper_bench
 
       # WebP decoding is now a hard link-time dependency on libwebp
       # (src/webp_decode.*), not the old optional Qt image-format plugin.
