@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -492,4 +493,253 @@ TEST(PipeServer, StopUnblocksRunEvenWhenNoClientHasConnected) {
     EXPECT_LT(
         std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
         static_cast<long long>(kRunJoinTimeoutMs));
+}
+
+// ─── Frames of every size, in both directions ─────────────────────────────
+
+namespace {
+
+// Around the size up to which length and payload share one write (4 KiB), the
+// pipe buffer (64 KiB), and the size above which the server drops its request
+// buffer (2 MiB). Long and short alternate so leftovers would show.
+const std::size_t kMixedSizes[] = {
+    1, 3 * 1024 * 1024 + 7, 0, 4096, 65536, 4095, 2 * 1024 * 1024, 1, 4097, 65532,
+    0, 5 * 1024 * 1024, 4096, 2, 65537, 4095, 4097, 0, 1};
+
+// Contents depend on the frame's index, so a neighbour's bytes never match.
+std::vector<std::uint8_t> FramePayload(std::size_t index, std::size_t size) {
+    std::vector<std::uint8_t> v(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        v[i] = static_cast<std::uint8_t>((i * 7 + (i >> 9)) ^ (index * 37 + 11));
+    }
+    return v;
+}
+
+}  // namespace
+
+TEST(PipeServer, RequestsOfEverySizeReachTheHandlerIntact) {
+    const auto  pipe_name = MakeUniqueTestPipeName();
+    std::size_t index     = 0;  // pipe thread only
+    leviathan::clipboard_helper::MessageHandler handler =
+        [&](const std::vector<std::uint8_t>& req) -> std::vector<std::uint8_t> {
+            const bool ok = req == FramePayload(index, kMixedSizes[index]);
+            ++index;
+            return {static_cast<std::uint8_t>(ok ? 1 : 2)};
+        };
+    ServerFixture fixture(pipe_name, handler);
+    fixture.Start();
+    Handle client = ConnectClient(pipe_name);
+    ASSERT_TRUE(client.valid());
+
+    for (std::size_t i = 0; i < std::size(kMixedSizes); ++i) {
+        ASSERT_TRUE(WriteFrame(client.get(), FramePayload(i, kMixedSizes[i]), kClientIoTimeoutMs));
+        std::vector<std::uint8_t> verdict;
+        ASSERT_TRUE(ReadFrame(client.get(), verdict, kClientIoTimeoutMs));
+        EXPECT_EQ(verdict, std::vector<std::uint8_t>{1});
+    }
+}
+
+TEST(PipeServer, PushedFramesOfEverySizeArriveIntactAndInOrder) {
+    const auto pipe_name = MakeUniqueTestPipeName();
+    PipeServer* server   = nullptr;
+    // Pushing from the handler guarantees the client is connected.
+    leviathan::clipboard_helper::MessageHandler handler =
+        [&](const std::vector<std::uint8_t>&) -> std::vector<std::uint8_t> {
+            bool ok = true;
+            for (std::size_t i = 0; i < std::size(kMixedSizes); ++i) {
+                ok = server->SendFrame(FramePayload(i, kMixedSizes[i])) && ok;
+            }
+            return {static_cast<std::uint8_t>(ok ? 1 : 2)};
+        };
+    ServerFixture fixture(pipe_name, handler);
+    server = &fixture.server();
+    fixture.Start();
+    Handle client = ConnectClient(pipe_name);
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(WriteFrame(client.get(), {0x01}, kClientIoTimeoutMs));
+
+    std::vector<std::uint8_t> frame;
+    for (std::size_t i = 0; i < std::size(kMixedSizes); ++i) {
+        ASSERT_TRUE(ReadFrame(client.get(), frame, kClientIoTimeoutMs));
+        ASSERT_EQ(frame.size(), kMixedSizes[i]);
+        EXPECT_TRUE(frame == FramePayload(i, kMixedSizes[i]));
+    }
+    ASSERT_TRUE(ReadFrame(client.get(), frame, kClientIoTimeoutMs));
+    EXPECT_EQ(frame, std::vector<std::uint8_t>{1});
+}
+
+TEST(PipeServer, PipelinedRequestsAreEchoedIntactWhileBothSidesAreBusy) {
+    // All requests go out before the first reply is read, so the server reads
+    // into its reused buffer while its writer is still sending older replies.
+    const auto pipe_name = MakeUniqueTestPipeName();
+    leviathan::clipboard_helper::MessageHandler handler =
+        [](const std::vector<std::uint8_t>& req) { return req; };
+    ServerFixture fixture(pipe_name, handler);
+    fixture.Start();
+    Handle client = ConnectClient(pipe_name);
+    ASSERT_TRUE(client.valid());
+
+    for (std::size_t i = 0; i < std::size(kMixedSizes); ++i) {
+        ASSERT_TRUE(WriteFrame(client.get(), FramePayload(i, kMixedSizes[i]), kClientIoTimeoutMs));
+    }
+    for (std::size_t i = 0; i < std::size(kMixedSizes); ++i) {
+        if (kMixedSizes[i] == 0) continue;  // an empty reply is no reply
+        std::vector<std::uint8_t> frame;
+        ASSERT_TRUE(ReadFrame(client.get(), frame, kClientIoTimeoutMs));
+        ASSERT_EQ(frame.size(), kMixedSizes[i]);
+        EXPECT_TRUE(frame == FramePayload(i, kMixedSizes[i]));
+    }
+}
+
+TEST(PipeServer, SmallFrameArrivesInOneWriteAndALargerOneInTwo) {
+    // A read that is already pending completes with the first write's bytes:
+    // a separate length write completes it with 4.
+    const auto pipe_name = MakeUniqueTestPipeName();
+    leviathan::clipboard_helper::MessageHandler handler =
+        [](const std::vector<std::uint8_t>& req) { return req; };
+    ServerFixture fixture(pipe_name, handler);
+    fixture.Start();
+    Handle client = ConnectClient(pipe_name);
+    ASSERT_TRUE(client.valid());
+    // One round trip first, so the client is known to be served.
+    std::vector<std::uint8_t> reply;
+    ASSERT_TRUE(WriteFrame(client.get(), {0x01}, kClientIoTimeoutMs));
+    ASSERT_TRUE(ReadFrame(client.get(), reply, kClientIoTimeoutMs));
+
+    for (const std::size_t size : {0, 1, 4096, 8191, 8192, 8193, 20000}) {
+        std::vector<std::uint8_t> buf(65536);
+        Handle     event{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        OVERLAPPED ov{};
+        ov.hEvent = event.get();
+        const BOOL  done = ::ReadFile(client.get(), buf.data(), static_cast<DWORD>(buf.size()),
+                                      nullptr, &ov);
+        const DWORD err  = ::GetLastError();
+        ASSERT_TRUE(!done && err == ERROR_IO_PENDING);
+        const auto payload = FramePayload(size, size);
+        const bool sent    = fixture.server().SendFrame(payload);
+        DWORD      got     = 0;
+        // Also cancels the read, so `buf` cannot be written to afterwards.
+        ASSERT_TRUE(WaitOverlapped(client.get(), ov, kClientIoTimeoutMs, got));
+        ASSERT_TRUE(sent);
+        ASSERT_EQ(static_cast<std::size_t>(got), size <= 8192 ? size + 4 : 4);
+        ASSERT_TRUE(ReadAll(client.get(), buf.data() + got, static_cast<DWORD>(size + 4) - got,
+                            kClientIoTimeoutMs));
+        std::uint32_t len = 0;
+        std::memcpy(&len, buf.data(), sizeof(len));
+        EXPECT_EQ(static_cast<std::size_t>(len), size);
+        EXPECT_TRUE(std::vector<std::uint8_t>(buf.begin() + 4, buf.begin() + 4 + len) == payload);
+    }
+}
+
+TEST(PipeServer, FramesAreIntactForAClientThatReadsInSmallPieces) {
+    // More than the pipe buffers, so the server's writes have to wait for the
+    // client in the middle of a frame.
+    const auto pipe_name = MakeUniqueTestPipeName();
+    leviathan::clipboard_helper::MessageHandler handler =
+        [](const std::vector<std::uint8_t>& req) { return req; };
+    ServerFixture fixture(pipe_name, handler);
+    fixture.Start();
+    Handle client = ConnectClient(pipe_name);
+    ASSERT_TRUE(client.valid());
+    std::vector<std::uint8_t> reply;
+    ASSERT_TRUE(WriteFrame(client.get(), {0x01}, kClientIoTimeoutMs));
+    ASSERT_TRUE(ReadFrame(client.get(), reply, kClientIoTimeoutMs));
+
+    std::vector<std::uint8_t> expected;
+    for (int round = 0; round < 12; ++round) {
+        for (const std::size_t size : {8191, 8192, 8193, 0, 100000}) {
+            const auto payload = FramePayload(static_cast<std::size_t>(round), size);
+            const auto len     = static_cast<std::uint32_t>(size);
+            const auto* p      = reinterpret_cast<const std::uint8_t*>(&len);
+            expected.insert(expected.end(), p, p + sizeof(len));
+            expected.insert(expected.end(), payload.begin(), payload.end());
+            ASSERT_TRUE(fixture.server().SendFrame(payload));
+        }
+    }
+    std::vector<std::uint8_t> got(expected.size());
+    std::size_t at = 0;
+    for (std::size_t piece = 1; at < got.size(); piece = piece * 5 % 3001 + 1) {
+        const std::size_t n = std::min(piece, got.size() - at);
+        ASSERT_TRUE(ReadAll(client.get(), got.data() + at, static_cast<DWORD>(n), kClientIoTimeoutMs));
+        at += n;
+    }
+    EXPECT_TRUE(got == expected);
+}
+
+TEST(PipeServer, AClientThatLeavesInTheMiddleOfAFrameDoesNotAffectTheNext) {
+    const auto pipe_name = MakeUniqueTestPipeName();
+    leviathan::clipboard_helper::MessageHandler handler =
+        [](const std::vector<std::uint8_t>& req) { return req; };
+    ServerFixture fixture(pipe_name, handler);
+    fixture.Start();
+    for (const std::size_t size : {8192, 8193, 1000000}) {
+        {
+            Handle client = ConnectClient(pipe_name);
+            ASSERT_TRUE(client.valid());
+            ASSERT_TRUE(WriteFrame(client.get(), FramePayload(1, size), kClientIoTimeoutMs));
+            std::uint8_t start[10];
+            ASSERT_TRUE(ReadAll(client.get(), start, sizeof(start), kClientIoTimeoutMs));
+        }
+        Handle client = ConnectClient(pipe_name);
+        ASSERT_TRUE(client.valid());
+        for (const std::size_t next : {1, 8192, 8193}) {
+            std::vector<std::uint8_t> reply;
+            ASSERT_TRUE(WriteFrame(client.get(), FramePayload(2, next), kClientIoTimeoutMs));
+            ASSERT_TRUE(ReadFrame(client.get(), reply, kClientIoTimeoutMs));
+            EXPECT_TRUE(reply == FramePayload(2, next));
+        }
+    }
+}
+
+// ─── A client leaves and another one comes ───────────────────────────────
+
+TEST(PipeServer, FramesForAClientThatLeftNeverReachTheNext) {
+    const auto pipe_name = MakeUniqueTestPipeName();
+    leviathan::clipboard_helper::MessageHandler handler =
+        [](const std::vector<std::uint8_t>& req) { return req; };
+    ServerFixture     fixture(pipe_name, handler);
+    std::atomic<int>  connected{0}, gone{0};
+    std::atomic<bool> send_refused{true}, in_order{true};
+    PipeServer&       server = fixture.server();
+    server.SetOnConnect([&]() -> std::vector<std::uint8_t> {
+        if (gone.load() != connected.load()) in_order.store(false);
+        return {'R', static_cast<std::uint8_t>(++connected)};
+    });
+    server.SetOnDisconnect([&] {
+        ++gone;
+        // Nobody is there to receive it, and it must not be kept.
+        if (server.SendFrame({0xDD})) send_refused.store(false);
+    });
+    fixture.Start();
+    for (int round = 1; round <= 3; ++round) {
+        // Without the pauses of ConnectClient, which would let the old frames
+        // be dropped in peace.
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (const ULONGLONG start = ::GetTickCount64();
+             h == INVALID_HANDLE_VALUE && ::GetTickCount64() - start < 10'000; ::SwitchToThread()) {
+            h = ::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED, nullptr);
+        }
+        Handle client{h};
+        ASSERT_TRUE(client.valid());
+        std::vector<std::uint8_t> frame;
+        ASSERT_TRUE(ReadFrame(client.get(), frame, kClientIoTimeoutMs));
+        const std::vector<std::uint8_t> ready{'R', static_cast<std::uint8_t>(round)};
+        EXPECT_TRUE(frame == ready);
+        ASSERT_TRUE(WriteFrame(client.get(), {0x55}, kClientIoTimeoutMs));
+        ASSERT_TRUE(ReadFrame(client.get(), frame, kClientIoTimeoutMs));
+        EXPECT_TRUE(frame == std::vector<std::uint8_t>{0x55});
+        // The first fills the pipe, so the others are still queued when the
+        // client leaves without reading any.
+        for (const std::size_t size : {1000000, 10, 9000, 1000000, 0}) {
+            ASSERT_TRUE(server.SendFrame(FramePayload(3, size)));
+        }
+        // So many that dropping them would still go on when the next client
+        // is there.
+        for (int i = 0; i < 100'000; ++i) ASSERT_TRUE(server.SendFrame({0xEE}));
+    }
+    for (int i = 0; i < 500 && gone.load() < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(gone.load(), 3);
+    EXPECT_TRUE(send_refused.load());
+    EXPECT_TRUE(in_order.load());
 }

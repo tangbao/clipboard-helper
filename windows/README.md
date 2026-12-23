@@ -37,14 +37,41 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Config Release -RunTest
 
 | Target | Framework | What it covers |
 |---|---|---|
-| `clipboard_helper_tests` | `tests/test_lite.h` (header-only) | wire codec, session, pipe server, log, work queue, descriptor builder |
-| `clipboard_helper_gtests` | GoogleTest | `DispatcherChunkProvider` — the FILE_CHUNK_REQUEST / FILE_CHUNK_DATA wait loop behind virtual-file paste (timeout, correlation, cancel, message pumping) |
+| `clipboard_helper_tests` | `tests/test_lite.h` (header-only) | wire codec, session, pipe server (frame sizes in both directions, which frames go out in one write, slow and leaving clients, nothing left over for the next one), log, work queue, descriptor builder |
+| `clipboard_helper_gtests` | GoogleTest | `DispatcherChunkProvider` — the FILE_CHUNK_REQUEST / FILE_CHUNK_DATA wait loop behind virtual-file paste (timeout, correlation, cancel, message pumping) and its started requests (out-of-order replies, abandoning, whose reply a second request may share, a lost connection); the read-ahead of the `IStream` a paste reads from (contents, requests in flight, seek, short and failed replies), its retries on a fake clock (budgets, a missing file versus a lost link, a changed source, cancel) and reading again after the file changed; `FileSources` — which file and which version a chunk is served from, with real temporary files |
+| `clipboard_helper_dispatch_test` | GoogleTest | which clipboard events end a running paste and the files it has not opened yet, and that a lost connection does not; which file without a path (a mail attachment, say) a chunk request means: dispatcher, STA thread, pipe and OLE clipboard together. It moves itself to a private window station, so the user's clipboard is neither read nor changed |
 | `clipboard_helper_paste_roundtrip_test` | test_lite | `IDataObject` server through a real OLE clipboard round trip |
-| `clipboard_helper_wic_test` | test_lite | WIC PNG ↔ BGRA |
+| `clipboard_helper_wic_test` | test_lite | WIC PNG ↔ BGRA, 24bpp for opaque images, decoding into caller memory |
 
 GoogleTest is a test-only dependency: `tests/CMakeLists.txt` fetches the pinned release tarball (SHA-256 checked) at configure time, so the first configure needs network access; the production exe still links only Windows system DLLs. New suites that want fixtures or bounded multi-threaded waits go into `clipboard_helper_gtests`; the test_lite suites stay as they are.
 
 Two local gotchas: `build.ps1` sets both `CMAKE_CXX_COMPILER` and `CMAKE_C_COMPILER` to clang-cl because GoogleTest's `project()` enables C and CMake would otherwise pick the GNU-driver `clang.exe` and feed it MSVC flags. And `clipboard_helper_paste_roundtrip_test` takes the real OLE clipboard, so it fails intermittently while a live `leviathan-clipboard-helper.exe` (e.g. one spawned by a local leviathan) is watching the clipboard — stop that helper or trust the CI run for that target.
+
+## Benchmark
+
+`build/Release/helper_bench.exe` starts the real helper and plays both the parent and
+the other applications on the desktop: file lists, `FILE_CHUNK_REQUEST` at
+several chunk sizes and depths, pasting remote files (also with latency,
+outages and sources that change), text, and images. It runs in a private window
+station, so the user's clipboard is neither read nor changed. Every scenario
+checks the bytes it receives.
+
+```powershell
+$helper = "build\Release\leviathan-clipboard-helper.exe"
+build\Release\helper_bench.exe --helper $helper                     # all scenarios
+build\Release\helper_bench.exe --helper $helper --filter file-read  # some of them; --list names them
+build\Release\helper_bench.exe --helper $helper --smoke             # each once, only the checks (run by ctest)
+```
+
+To compare with an older build, pass it as the baseline. Rounds alternate
+between the two, but timings still need a quiet machine:
+
+```powershell
+build\Release\helper_bench.exe --helper $helper --baseline old\leviathan-clipboard-helper.exe --max-regression 25
+```
+
+Set `LEVIATHAN_CLIPBOARD_HELPER_TRACE=1` to make the helper log per-chunk
+detail; it is off by default because it slows transfers.
 
 ## Run (Smoke Test)
 

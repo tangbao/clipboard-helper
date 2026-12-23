@@ -265,9 +265,22 @@ FetchContent_MakeAvailable(googletest)
 # request) and user32 (MsgWaitForMultipleObjects / PeekMessage) — no OLE,
 # no PipeServer — which is what lets it be tested with a captured
 # SendFrameFn and a short timeout.
+#
+# virtual_file_stream_test.cpp drives the IStream that sits on top of it,
+# virtual_file_resume_test.cpp its retries, on a clock of its own.
+# file_source_test.cpp reads real files from the temporary directory.
+# virtual_file_provider.cpp takes its format ids from clipboard_ops.cpp, which
+# brings in WIC and OLE; the suite itself never opens the clipboard.
 add_executable(clipboard_helper_gtests
     chunk_provider_test.cpp
+    virtual_file_stream_test.cpp
+    virtual_file_resume_test.cpp
+    file_source_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/virtual_file_provider.cpp
+    ${CMAKE_SOURCE_DIR}/src/clipboard_ops.cpp
+    ${CMAKE_SOURCE_DIR}/src/wic_image.cpp
     ${CMAKE_SOURCE_DIR}/src/chunk_provider.cpp
+    ${CMAKE_SOURCE_DIR}/src/file_source.cpp
     ${CMAKE_SOURCE_DIR}/src/dispatch_codec.cpp
     ${CMAKE_SOURCE_DIR}/src/string_utils.cpp
     ${CMAKE_SOURCE_DIR}/src/clipboard_format.cpp
@@ -301,8 +314,10 @@ target_compile_options(clipboard_helper_gtests PRIVATE
 # user32 — MsgWaitForMultipleObjects / PeekMessageW / PostThreadMessageW
 #   (the wait loop pumps the STA queue; tests drive it the same way).
 # advapi32 — transitively via log.cpp / string_utils.
+# The rest — virtual_file_provider.cpp and what it pulls in.
 target_link_libraries(clipboard_helper_gtests PRIVATE
     GTest::gtest_main user32 advapi32
+    ole32 oleaut32 shell32 shlwapi uuid windowscodecs
 )
 
 set_target_properties(clipboard_helper_gtests PROPERTIES
@@ -312,3 +327,60 @@ set_target_properties(clipboard_helper_gtests PROPERTIES
 
 add_test(NAME clipboard_helper_gtests
          COMMAND clipboard_helper_gtests)
+
+# The dispatcher with its STA thread, pipe and OLE clipboard. The program moves
+# itself to a private window station first, so it is safe to run anywhere.
+add_executable(clipboard_helper_dispatch_test
+    dispatch_paste_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/dispatch.cpp
+    ${CMAKE_SOURCE_DIR}/src/sta_worker.cpp
+    ${CMAKE_SOURCE_DIR}/src/work_queue.cpp
+    ${CMAKE_SOURCE_DIR}/src/pipe_server.cpp
+    ${CMAKE_SOURCE_DIR}/src/virtual_file_provider.cpp
+    ${CMAKE_SOURCE_DIR}/src/clipboard_ops.cpp
+    ${CMAKE_SOURCE_DIR}/src/wic_image.cpp
+    ${CMAKE_SOURCE_DIR}/src/chunk_provider.cpp
+    ${CMAKE_SOURCE_DIR}/src/file_source.cpp
+    ${CMAKE_SOURCE_DIR}/src/dispatch_codec.cpp
+    ${CMAKE_SOURCE_DIR}/src/string_utils.cpp
+    ${CMAKE_SOURCE_DIR}/src/clipboard_format.cpp
+    ${CMAKE_SOURCE_DIR}/src/proto_wire.cpp
+    ${CMAKE_SOURCE_DIR}/src/log.cpp
+)
+
+target_include_directories(clipboard_helper_dispatch_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_compile_definitions(clipboard_helper_dispatch_test PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _WIN32_WINNT=0x0A00
+)
+
+target_compile_options(clipboard_helper_dispatch_test PRIVATE
+    /W4
+    /WX
+    /permissive-
+    /utf-8
+    /EHsc
+    $<$<CONFIG:Release>:/O2>
+    $<$<CONFIG:Debug>:/Od /Zi>
+)
+
+target_link_libraries(clipboard_helper_dispatch_test PRIVATE
+    GTest::gtest user32 advapi32
+    ole32 oleaut32 shell32 shlwapi uuid windowscodecs
+)
+
+set_target_properties(clipboard_helper_dispatch_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    OUTPUT_NAME clipboard_helper_dispatch_test
+)
+
+add_test(NAME clipboard_helper_dispatch_test
+         COMMAND clipboard_helper_dispatch_test)
+set_tests_properties(clipboard_helper_dispatch_test PROPERTIES TIMEOUT 400)

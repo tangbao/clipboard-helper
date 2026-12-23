@@ -177,9 +177,9 @@ bool ReadClipboardDibToBgra(BgraImage& out) {
     return true;
 }
 
-}  // namespace
-
-bool ReadClipboard(HWND owner, ClipboardSnapshot& out) {
+// ReadClipboard minus the PNG encode: an image is returned as raw pixels in
+// `image` with content_type Image and image_png still empty.
+bool ReadClipboardRaw(HWND owner, ClipboardSnapshot& out, BgraImage& image) {
     ClipboardScope scope(owner);
     if (!scope) {
         return false;
@@ -251,15 +251,25 @@ bool ReadClipboard(HWND owner, ClipboardSnapshot& out) {
     }
 
     if (::IsClipboardFormatAvailable(CF_DIB) || ::IsClipboardFormatAvailable(CF_DIBV5)) {
-        BgraImage img;
-        if (ReadClipboardDibToBgra(img)) {
-            if (BgraToPng(img, out.image_png)) {
-                out.content_type = proto::ClipboardContentType::Image;
-                return true;
-            }
+        if (ReadClipboardDibToBgra(image)) {
+            out.content_type = proto::ClipboardContentType::Image;
+            return true;
         }
     }
 
+    return false;
+}
+
+}  // namespace
+
+bool ReadClipboard(HWND owner, ClipboardSnapshot& out) {
+    BgraImage image;
+    if (!ReadClipboardRaw(owner, out, image)) return false;
+    if (out.content_type != proto::ClipboardContentType::Image) return true;
+    // Encoding a 4K image takes a few hundred milliseconds. The clipboard is
+    // closed by now, so other applications can use it meanwhile.
+    if (BgraToPng(image, out.image_png)) return true;
+    out.content_type = proto::ClipboardContentType::Unspecified;
     return false;
 }
 
@@ -328,87 +338,85 @@ HGLOBAL CopyToHGlobal(const std::uint8_t* data, std::size_t len) {
     return hglobal;
 }
 
-// Produce PNG bytes for the "PNG" clipboard format from the image bytes the
-// parent sent. If `data` already has the PNG signature the bytes are used
-// unchanged; otherwise they are decoded with PngToBgra (WIC accepts other
-// containers too) and re-encoded with BgraToPng. Returns false if no PNG
-// could be produced.
-bool EnsurePngBytes(const std::uint8_t* data, std::size_t len,
-                    std::vector<std::uint8_t>& out_png) {
-    out_png.clear();
-    if (data == nullptr || len == 0) return false;
-    if (HasPngSignature(data, len)) {
-        out_png.assign(data, data + len);
-        return true;
+// Decode an image straight into a CF_DIBV5 HGLOBAL, so the pixels exist once
+// instead of in a decode buffer, a payload vector and the HGLOBAL. Returns
+// nullptr on failure.
+HGLOBAL DecodeToDibV5HGlobal(const std::uint8_t* data, std::size_t len,
+                             int& out_width, int& out_height) {
+    HGLOBAL hglobal = nullptr;
+    const bool ok = DecodeToBgra(data, len, [&](int width, int height) -> std::uint8_t* {
+        const std::size_t pixels = static_cast<std::size_t>(width) * height * 4;
+        // Zeroed: the decoder writes it, and what it leaves out must not be
+        // helper memory.
+        hglobal = ::GlobalAlloc(GHND, sizeof(BITMAPV5HEADER) + pixels);
+        if (hglobal == nullptr) return nullptr;
+        auto* base = static_cast<std::uint8_t*>(::GlobalLock(hglobal));
+        if (base == nullptr) {
+            ::GlobalFree(hglobal);
+            hglobal = nullptr;
+            return nullptr;
+        }
+        FillDibV5Header(*reinterpret_cast<BITMAPV5HEADER*>(base), width, height);
+        out_width  = width;
+        out_height = height;
+        return base + sizeof(BITMAPV5HEADER);
+    });
+    if (hglobal == nullptr) return nullptr;
+    ::GlobalUnlock(hglobal);
+    if (!ok) {
+        ::GlobalFree(hglobal);
+        return nullptr;
     }
-    BgraImage img;
-    if (!PngToBgra(data, len, img)) return false;
-    return BgraToPng(img, out_png);
+    return hglobal;
+}
+
+// CF_DIB HGLOBAL from top-down BGRA pixels, or nullptr.
+HGLOBAL BuildDibHGlobal(int width, int height, const std::uint8_t* pixels) {
+    const std::size_t bytes = sizeof(BITMAPINFOHEADER) +
+                              static_cast<std::size_t>(width) * height * 4;
+    HGLOBAL hglobal = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hglobal == nullptr) return nullptr;
+    auto* base = static_cast<std::uint8_t*>(::GlobalLock(hglobal));
+    if (base == nullptr) {
+        ::GlobalFree(hglobal);
+        return nullptr;
+    }
+    FillDib(base, width, height, pixels);
+    ::GlobalUnlock(hglobal);
+    return hglobal;
 }
 
 }  // namespace
 
 bool WriteClipboardImagePng(HWND owner, const std::uint8_t* png, std::size_t png_len) {
-    // Decode PNG → 32bpp BGRA top-down outside the clipboard lock so any
-    // WIC error doesn't strand an empty clipboard.
-    BgraImage img;
-    if (!PngToBgra(png, png_len, img)) {
-        return false;
-    }
-
-    // All decode / encode / payload building happens here, before the
-    // clipboard is opened, and each payload vector is scoped so its memory is
-    // released as soon as the equivalent HGLOBAL exists — holding the pixels
-    // plus three full copies of them (CF_DIBV5, CF_DIB, PNG) at once would
-    // triple the peak footprint for large images.
-
-    // BITMAPV5HEADER + pixel rows. The pure layout is in clipboard_format.cpp
-    // so it can be unit-tested without WIC. Caller-side responsibility:
-    // copy the buffer into an HGLOBAL the OS can own.
-    HGLOBAL hglobal = nullptr;
-    {
-        const std::vector<std::uint8_t> payload = BuildCfDibV5Payload(
-            img.width, img.height, img.pixels.data(), img.pixels.size());
-        if (payload.empty()) {
-            LH_LOG_ERROR("BuildCfDibV5Payload rejected the decoded image");
-            return false;
-        }
-        hglobal = CopyToHGlobal(payload.data(), payload.size());
-    }
+    // Every payload is built before the clipboard is opened: a WIC error must
+    // not strand an empty clipboard, and the work must not run while other
+    // applications are locked out.
+    int width = 0, height = 0;
+    HGLOBAL hglobal = DecodeToDibV5HGlobal(png, png_len, width, height);
     if (hglobal == nullptr) {
-        LH_LOG_ERROR("GlobalAlloc(CF_DIBV5) failed");
+        LH_LOG_WARN("WriteClipboardImagePng: could not decode the image");
         return false;
     }
 
-    // CF_DIB companion. Best-effort: an empty payload or a failed copy simply
-    // means that format is skipped.
+    // CF_DIB and "PNG" are companions, both best-effort: a failed copy simply
+    // means that format is skipped. The input bytes are published verbatim
+    // when they already are a PNG, otherwise re-encoded from the pixels.
     HGLOBAL dib_hglobal = nullptr;
-    {
-        const std::vector<std::uint8_t> payload = BuildCfDibPayload(
-            img.width, img.height, img.pixels.data(), img.pixels.size());
-        if (!payload.empty()) {
-            dib_hglobal = CopyToHGlobal(payload.data(), payload.size());
-        }
-    }
-
-    // "PNG" companion, also best-effort: the input bytes are copied verbatim
-    // when they already are a PNG, otherwise the image is re-encoded from the
-    // pixels decoded above (never decoded a second time).
     HGLOBAL png_hglobal = nullptr;
-    {
+    if (const auto* v5 = static_cast<const std::uint8_t*>(::GlobalLock(hglobal))) {
+        const std::uint8_t* pixels = v5 + sizeof(BITMAPV5HEADER);
+        dib_hglobal = BuildDibHGlobal(width, height, pixels);
         if (HasPngSignature(png, png_len)) {
             png_hglobal = CopyToHGlobal(png, png_len);
         } else {
             std::vector<std::uint8_t> png_bytes;
-            if (BgraToPng(img, png_bytes)) {
+            if (BgraToPng(pixels, width, height, png_bytes)) {
                 png_hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
             }
         }
+        ::GlobalUnlock(hglobal);
     }
-
-    // Every payload is built; the pixels are dead weight from here on.
-    img.pixels.clear();
-    img.pixels.shrink_to_fit();
 
     // EmptyClipboard + SetClipboardData both require the clipboard to be
     // open; we open it here just before the OS-mutating block so the
@@ -604,34 +612,6 @@ bool RenderTextDuringWmRenderFormat(const std::wstring& text) {
     return true;
 }
 
-namespace {
-
-// Build a CF_DIBV5-shaped HGLOBAL from PNG bytes via WIC. Returns nullptr
-// on failure. Shared between the Open/Close write path and the
-// WM_RENDERFORMAT render path.
-HGLOBAL BuildDibV5HGlobalFromPng(const std::uint8_t* png, std::size_t png_len) {
-    BgraImage img;
-    if (!PngToBgra(png, png_len, img)) {
-        return nullptr;
-    }
-    const std::vector<std::uint8_t> payload = BuildCfDibV5Payload(
-        img.width, img.height, img.pixels.data(), img.pixels.size());
-    if (payload.empty()) return nullptr;
-
-    HGLOBAL hglobal = ::GlobalAlloc(GMEM_MOVEABLE, payload.size());
-    if (hglobal == nullptr) return nullptr;
-    auto* base = static_cast<std::uint8_t*>(::GlobalLock(hglobal));
-    if (base == nullptr) {
-        ::GlobalFree(hglobal);
-        return nullptr;
-    }
-    std::memcpy(base, payload.data(), payload.size());
-    ::GlobalUnlock(hglobal);
-    return hglobal;
-}
-
-}  // namespace
-
 bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::size_t png_len) {
     // Each advertised format gets its own payload layout: "PNG" serves the
     // original PNG bytes, CF_DIBV5 the BITMAPV5HEADER variant, and CF_DIB
@@ -639,9 +619,15 @@ bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::
     // consumers can decode.
     const UINT cf_png = GetCfPng();
     if (cf_png != 0 && format == cf_png) {
-        std::vector<std::uint8_t> png_bytes;
-        if (!EnsurePngBytes(png, png_len, png_bytes)) return false;
-        HGLOBAL hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+        HGLOBAL hglobal = nullptr;
+        if (HasPngSignature(png, png_len)) {
+            hglobal = CopyToHGlobal(png, png_len);
+        } else {
+            BgraImage img;
+            std::vector<std::uint8_t> png_bytes;
+            if (!PngToBgra(png, png_len, img) || !BgraToPng(img, png_bytes)) return false;
+            hglobal = CopyToHGlobal(png_bytes.data(), png_bytes.size());
+        }
         if (hglobal == nullptr) return false;
         if (::SetClipboardData(format, hglobal) == nullptr) {
             ::GlobalFree(hglobal);
@@ -650,7 +636,8 @@ bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::
         return true;
     }
     if (format == CF_DIBV5) {
-        HGLOBAL hglobal = BuildDibV5HGlobalFromPng(png, png_len);
+        int width = 0, height = 0;
+        HGLOBAL hglobal = DecodeToDibV5HGlobal(png, png_len, width, height);
         if (hglobal == nullptr) return false;
         if (::SetClipboardData(format, hglobal) == nullptr) {
             ::GlobalFree(hglobal);
@@ -661,10 +648,7 @@ bool RenderImageDuringWmRenderFormat(UINT format, const std::uint8_t* png, std::
     if (format == CF_DIB) {
         BgraImage img;
         if (!PngToBgra(png, png_len, img)) return false;
-        const std::vector<std::uint8_t> payload = BuildCfDibPayload(
-            img.width, img.height, img.pixels.data(), img.pixels.size());
-        if (payload.empty()) return false;
-        HGLOBAL hglobal = CopyToHGlobal(payload.data(), payload.size());
+        HGLOBAL hglobal = BuildDibHGlobal(img.width, img.height, img.pixels.data());
         if (hglobal == nullptr) return false;
         if (::SetClipboardData(format, hglobal) == nullptr) {
             ::GlobalFree(hglobal);

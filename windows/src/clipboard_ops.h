@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "file_source.h"        // FileIdentity
 #include "helper_proto.h"
 #include "virtual_file_spec.h"  // VirtualFileSpec — input to BuildFileGroupDescriptorPayload
 
@@ -42,6 +43,9 @@ struct ClipboardSnapshot {
     std::wstring                 text;       // valid when content_type == Text
     std::vector<std::uint8_t>    image_png;  // valid when content_type == Image
     std::vector<std::wstring>    file_paths;
+    // Filled by the dispatcher, so that the announced size and the version
+    // served later come from one look at the file. Empty or as file_paths.
+    std::vector<FileIdentity>    file_stats;
     std::vector<VirtualFileEntry> virtual_files;
     // Caller-owned IDataObject reference (AddRef'd on success). The
     // dispatcher takes ownership and Releases when superseded. Read code
@@ -102,6 +106,13 @@ std::vector<std::uint8_t> BuildCfHdropPayload(const std::vector<std::wstring>& p
 std::vector<std::uint8_t> BuildCfDibV5Payload(int width, int height,
                                               const std::uint8_t* bgra_pixels,
                                               std::size_t pixel_bytes_len);
+
+// The same layouts written into memory the caller owns, for images that are
+// decoded straight into their HGLOBAL. Dimensions must already be validated.
+// FillDib writes the header and the flipped rows: `dst` holds
+// sizeof(BITMAPINFOHEADER) + width * 4 * height bytes.
+void FillDibV5Header(BITMAPV5HEADER& hdr, int width, int height);
+void FillDib(std::uint8_t* dst, int width, int height, const std::uint8_t* bgra_pixels);
 
 // Build the in-memory CF_DIB payload: BITMAPINFOHEADER (40 bytes) followed
 // by 32bpp BGRA pixel rows stored BOTTOM-UP. Pure: no GlobalAlloc / no

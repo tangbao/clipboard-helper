@@ -57,6 +57,16 @@ public:
     // owns serialization of the sub-message.
     void WriteSubMessageField(std::uint32_t field_number, const std::vector<std::uint8_t>& sub);
 
+    // Append bytes that are already encoded.
+    void WriteRaw(const std::uint8_t* data, std::size_t len) {
+        buf_.insert(buf_.end(), data, data + len);
+    }
+
+    // Allocate once for a message whose size is roughly known. Without it,
+    // a small field written after a large payload reallocates and copies
+    // the payload.
+    void Reserve(std::size_t bytes) { buf_.reserve(bytes); }
+
     const std::vector<std::uint8_t>& bytes() const { return buf_; }
     std::vector<std::uint8_t> take() { return std::move(buf_); }
 

@@ -34,12 +34,64 @@
 #include <ole2.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "virtual_file_spec.h"
 
 namespace leviathan::clipboard_helper {
+
+// The peer reports that the file changed while it was being read. Explorer
+// shows the system text for it: "... externally altered so that the opened
+// file is no longer valid".
+constexpr HRESULT kSourceChangedHr = __HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+
+// How long a stream keeps asking for a chunk that failed. Chunks are addressed
+// by offset, so asking again is always safe.
+//
+// The budget is wall-clock time without a received byte, from the start of the
+// first attempt that failed. A request that was not answered for 30 s has thus
+// used half of it, and a peer that never answers gets two or three attempts,
+// one that refuses at once about thirty. The budget is checked after an
+// attempt, so the last one may overrun it by the request timeout.
+struct RetryPolicy {
+    DWORD first_pause_ms{250};    // doubles after every attempt
+    DWORD max_pause_ms{2'000};
+    DWORD budget_ms{60'000};
+    // Limits for a file of which no byte has arrived, when that is not an
+    // interruption: nothing reached the paste as a whole within the last
+    // budget_ms, or other files of it do get through. The file is then more
+    // likely missing, and the user should hear about it soon.
+    int   fresh_retries{2};
+    DWORD fresh_budget_ms{3'000};
+};
+
+// A chunk request that is already on its way. Destroying it before Wait()
+// gives up on the reply.
+class ChunkRequest {
+public:
+    virtual ~ChunkRequest() = default;
+
+    // Blocks until the reply arrives; same results as ChunkProvider::FetchChunk.
+    // Call at most once.
+    virtual HRESULT Wait(std::vector<std::uint8_t>& out_data, bool& out_is_last) = 0;
+
+    // Part of Wait() spent as ChunkTicket::waited_ms describes.
+    virtual std::uint64_t WaitedMs() const { return 0; }
+};
+
+// On whose behalf a chunk is requested. A request for a tuple that is already
+// on the wire may share that reply only if both belong to one paste and the
+// frame was sent after the reader began. Anything else may be left over from
+// an earlier version of the file.
+struct ChunkTicket {
+    std::uint64_t paste{0};
+    std::uint64_t after{0};       // ChunkProvider::Sequence() when the reader began
+    // Out: time spent until an older request for the tuple was out of the
+    // way. It says nothing about the link, so no retry budget pays for it.
+    std::uint64_t waited_ms{0};
+};
 
 // Abstract callback the IDataObject uses to pull file bytes from upstream
 // (in practice the parent process via the dispatcher's PipeServer round-
@@ -69,13 +121,71 @@ public:
     //   S_OK            — bytes available in out_data (may be zero at EOF)
     //   E_ABORT         — caller-initiated cancellation
     //   STG_E_REVERTED  — clipboard ownership rotated, stream stale
-    //   E_FAIL          — transport / parent error
+    //   E_FAIL          — transport / parent error; may be asked again
+    //   kSourceChangedHr — the file changed; the transfer is over
     virtual HRESULT FetchChunk(const std::string&         transfer_id,
                                const std::string&         file_id,
                                std::uint64_t              offset,
                                std::uint32_t              size,
                                std::vector<std::uint8_t>& out_data,
                                bool&                      out_is_last) = 0;
+
+    // Send the request without waiting, so a stream can keep several in
+    // flight. Returns nullptr when the provider does not support it or the
+    // request could not be sent; the caller then uses FetchChunk, which
+    // reports why. The provider must outlive the returned request.
+    virtual std::unique_ptr<ChunkRequest> StartChunk(const std::string& transfer_id,
+                                                     const std::string& file_id,
+                                                     std::uint64_t      offset,
+                                                     std::uint32_t      size) {
+        (void)transfer_id; (void)file_id; (void)offset; (void)size;
+        return nullptr;
+    }
+
+    // The same on behalf of a stream. When the tuple is on the wire for
+    // someone the ticket may not share with, FetchFor first waits until that
+    // reply was dropped or can no longer come; a request from StartFor does so
+    // in its Wait(). Providers without shared requests need neither.
+    virtual HRESULT FetchFor(ChunkTicket&               ticket,
+                             const std::string&         transfer_id,
+                             const std::string&         file_id,
+                             std::uint64_t              offset,
+                             std::uint32_t              size,
+                             std::vector<std::uint8_t>& out_data,
+                             bool&                      out_is_last) {
+        (void)ticket;
+        return FetchChunk(transfer_id, file_id, offset, size, out_data, out_is_last);
+    }
+    virtual std::unique_ptr<ChunkRequest> StartFor(const ChunkTicket& ticket,
+                                                   const std::string& transfer_id,
+                                                   const std::string& file_id,
+                                                   std::uint64_t      offset,
+                                                   std::uint32_t      size) {
+        (void)ticket;
+        return StartChunk(transfer_id, file_id, offset, size);
+    }
+    // Number of the last request sent.
+    virtual std::uint64_t Sequence() const { return 0; }
+
+    // Waits between two attempts while pumping messages. S_OK once `ms` have
+    // passed, STG_E_REVERTED as soon as CancelEpoch() is no longer `epoch`,
+    // E_ABORT on WM_QUIT. Any other result means "do not try again", which is
+    // what a provider without retries gets.
+    virtual HRESULT Pause(DWORD ms, std::uint64_t epoch) {
+        (void)ms; (void)epoch;
+        return E_NOTIMPL;
+    }
+
+    // Advances whenever everything handed out so far becomes stale. A data
+    // object and its streams compare it with the value the data object was
+    // created under, so newer ones are unaffected.
+    virtual std::uint64_t CancelEpoch() const { return 0; }
+
+    // Clock the retry budget is measured with.
+    virtual std::uint64_t NowMs() const { return ::GetTickCount64(); }
+
+    // Text for the most recent E_FAIL, for the log.
+    virtual std::string LastError() const { return {}; }
 };
 
 // Create an IDataObject server that advertises CFSTR_FILEDESCRIPTORW
@@ -96,6 +206,7 @@ public:
 HRESULT CreateVirtualClipboardDataObject(std::vector<VirtualFileSpec> specs,
                                          std::string                  transfer_id,
                                          ChunkProvider*               provider,
-                                         IDataObject**                out_object);
+                                         IDataObject**                out_object,
+                                         const RetryPolicy&           retry = {});
 
 }  // namespace leviathan::clipboard_helper

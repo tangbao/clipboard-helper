@@ -7,7 +7,9 @@
 // the helper independent of protobuf-runtime tooling. If the schema grows
 // new fields, mirror them here.
 
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace leviathan::clipboard_helper::proto {
 
@@ -97,5 +99,22 @@ constexpr std::uint32_t kReqFieldContentType = 2;
 // DATA_REQUEST we previously sent).
 constexpr std::uint32_t kPDFieldContentHash  = 1;
 constexpr std::uint32_t kPDFieldData         = 2;
+
+// In HelperFileChunkData.error, possibly behind a prefix added by a relay: the
+// file changed while it was being read, so the transfer must not go on. The
+// only error text with a meaning.
+constexpr std::string_view kSourceChangedToken = "SOURCE_CHANGED";
+
+// Whole word only: a relay's text may quote a file name that contains it.
+inline bool IsSourceChanged(std::string_view error) {
+    const auto word = [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    for (std::size_t at = 0; (at = error.find(kSourceChangedToken, at)) != std::string_view::npos; ++at) {
+        const std::size_t end = at + kSourceChangedToken.size();
+        if ((at == 0 || !word(error[at - 1])) && (end == error.size() || !word(error[end]))) return true;
+    }
+    return false;
+}
 
 }  // namespace leviathan::clipboard_helper::proto

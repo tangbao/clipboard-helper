@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "file_source.h"
 #include "helper_proto.h"
 #include "virtual_file_provider.h"
 
@@ -23,6 +24,8 @@ class PipeServer;
 // when shen sends ANNOUNCE_DELAYED with content_type=Files — it round-
 // trips FILE_CHUNK_REQUEST / FILE_CHUNK_DATA through PipeServer.
 class DispatcherChunkProvider;
+struct ClipboardSnapshot;
+struct VirtualFileEntry;
 
 // Dispatcher owns the wiring between inbound HelperMessage frames (parsed by
 // HandleHelperMessage) and the STA worker that runs the actual clipboard
@@ -76,31 +79,33 @@ public:
     void ReleaseStaBoundResources(StaWorker* sta);
 
 private:
-    void HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payload);
-    void HandleProvideData(const std::vector<std::uint8_t>& sub_payload);
+    // Sub-message bytes point into the frame Handle() was given.
+    void HandleAnnounceDelayed(const std::uint8_t* data, std::size_t len);
+    void HandleProvideData(const std::uint8_t* data, std::size_t len);
 
-    // Handles FILE_CHUNK_REQUEST from the parent. Opens the file currently
-    // mapped to (file_id) under file_paths_mu_, reads the requested chunk
+    // Handles FILE_CHUNK_REQUEST from the parent. Opens the file
+    // that file_sources_ has for (transfer_id, file_id), reads the requested chunk
     // off disk, and ships FILE_CHUNK_DATA back through PipeServer::SendFrame.
     // Runs on the pipe-accept thread; file I/O is independent of the STA.
-    void HandleFileChunkRequest(const std::vector<std::uint8_t>& sub_payload);
+    void HandleFileChunkRequest(const std::uint8_t* data, std::size_t len);
 
     // Phase 2: handles FILE_CHUNK_DATA from the parent. The bytes are the
     // reply to a FILE_CHUNK_REQUEST our chunk_provider_ sent on behalf of
     // an outstanding IStream::Read inside a virtual-file paste. Routes the
     // payload to chunk_provider_ which unblocks the waiting STA caller.
-    void HandleFileChunkData(const std::vector<std::uint8_t>& sub_payload);
+    void HandleFileChunkData(const std::uint8_t* data, std::size_t len);
 
     // Refresh the local file path table whenever ReadClipboard reports
-    // ContentFiles. file_paths_[i] is the absolute path matching
+    // ContentFiles. file_paths[i] is the absolute path matching
     // FileMetadata.file_id="i" in the CLIPBOARD_CHANGED frame the parent
     // just received.
-    void UpdateFilePaths(const std::vector<std::wstring>& paths);
+    // Also records in snap.file_stats which version of each file that was.
+    void UpdateFilePaths(ClipboardSnapshot& snap);
 
     // Like UpdateFilePaths but for the virtual-file path (CFSTR_FILEDESCRIPTORW).
     // The IDataObject pointer is AddRef'd by the caller and we take
     // ownership — Release happens here when superseded or on Close.
-    void UpdateVirtualFiles(void* data_object, std::vector<std::uint32_t> lindex_by_id);
+    void UpdateVirtualFiles(void* data_object, const std::vector<VirtualFileEntry>& files);
 
     StaWorker*  sta_;
     PipeServer* pipe_;
@@ -129,15 +134,15 @@ private:
     bool                       cached_valid_{false};
     HANDLE                     render_event_{nullptr};  // manual-reset
 
-    // Map of file_id → absolute Win32 path. Populated from CLIPBOARD_CHANGED
+    // The local files by file_id. Populated from CLIPBOARD_CHANGED
     // / GET_CLIPBOARD snapshots; consumed by HandleFileChunkRequest when
     // the parent fetches file bytes for outbound transfer. file_id is the
     // decimal index as a string (matches EncodeFileMetadata in dispatch.cpp).
     std::mutex                                    file_paths_mu_;
-    std::unordered_map<std::string, std::wstring> file_paths_;
+    FileSources                                   file_sources_;
 
     // Virtual-file state (CFSTR_FILEDESCRIPTORW). Lives in the same mutex
-    // as file_paths_ since the two are mutually exclusive — the latest
+    // as file_sources_ since the two are mutually exclusive — the latest
     // ReadClipboard snapshot updates one or the other, never both.
     //   virtual_data_object_ — AddRef'd IDataObject pointer, owned by us.
     //   virtual_lindex_      — file_id → lindex for IDataObject::GetData.
@@ -161,11 +166,15 @@ private:
     // (any type), (b) a foreign clipboard owner takes over, or (c) the
     // helper shuts down (see ReleaseStaBoundResources).
     //
-    // Lives in the same mutex as file_paths_ — read/write only on the STA
+    // Lives in the same mutex as virtual_data_object_ — read/write only on the STA
     // worker for OleSetClipboard calls; the pointer itself is touched
     // exclusively from the STA thread so the existing mutex coverage is
     // belt-and-braces.
     IDataObject*               outbound_data_object_{nullptr};
+    // What outbound_data_object_ was made from, to recognize the same
+    // announcement when a peer repeats it. STA worker only.
+    std::string                  outbound_transfer_id_;
+    std::vector<VirtualFileSpec> outbound_specs_;
 };
 
 }  // namespace leviathan::clipboard_helper

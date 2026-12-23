@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -41,6 +42,44 @@ ComPtr<IWICImagingFactory>& Factory() {
     return g_factory;
 }
 
+bool IsOpaque(const std::uint8_t* bgra, std::size_t pixel_count) {
+    for (std::size_t i = 0; i < pixel_count; ++i) {
+        if (bgra[i * 4 + 3] != 0xFF) return false;
+    }
+    return true;
+}
+
+// Hands the pixels to the encoder, dropping alpha in strips when `opaque`.
+bool WriteRows(IWICBitmapFrameEncode* frame, const std::uint8_t* bgra,
+               int width, int height, bool opaque) {
+    const UINT src_stride = static_cast<UINT>(width) * 4;
+    if (!opaque) {
+        return SUCCEEDED(frame->WritePixels(static_cast<UINT>(height), src_stride,
+                                            src_stride * static_cast<UINT>(height),
+                                            const_cast<BYTE*>(bgra)));
+    }
+    constexpr int kStripRows = 64;
+    const UINT stride = (static_cast<UINT>(width) * 3 + 3) & ~3u;
+    std::vector<std::uint8_t> strip(static_cast<std::size_t>(stride) * kStripRows);
+    for (int y = 0; y < height; y += kStripRows) {
+        const int rows = (std::min)(kStripRows, height - y);
+        for (int r = 0; r < rows; ++r) {
+            const std::uint8_t* src = bgra + static_cast<std::size_t>(y + r) * src_stride;
+            std::uint8_t* dst = strip.data() + static_cast<std::size_t>(r) * stride;
+            for (int x = 0; x < width; ++x) {
+                dst[x * 3 + 0] = src[x * 4 + 0];
+                dst[x * 3 + 1] = src[x * 4 + 1];
+                dst[x * 3 + 2] = src[x * 4 + 2];
+            }
+        }
+        if (FAILED(frame->WritePixels(static_cast<UINT>(rows), stride,
+                                      stride * static_cast<UINT>(rows), strip.data()))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 void ResetWicFactoryForThread() {
@@ -48,6 +87,17 @@ void ResetWicFactoryForThread() {
 }
 
 bool PngToBgra(const std::uint8_t* data, std::size_t len, BgraImage& out) {
+    const bool ok = DecodeToBgra(data, len, [&out](int width, int height) {
+        out.width  = width;
+        out.height = height;
+        out.pixels.resize(static_cast<std::size_t>(width) * height * 4);
+        return out.pixels.data();
+    });
+    if (!ok) out.pixels.clear();
+    return ok;
+}
+
+bool DecodeToBgra(const std::uint8_t* data, std::size_t len, const PixelAllocator& alloc) {
     auto& factory = Factory();
     if (factory == nullptr) return false;
 
@@ -110,28 +160,35 @@ bool PngToBgra(const std::uint8_t* data, std::size_t len, BgraImage& out) {
     }
 
     const UINT stride = width * 4;
-    out.width  = static_cast<int>(width);
-    out.height = static_cast<int>(height);
-    out.pixels.assign(static_cast<std::size_t>(stride) * height, 0);
-    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(out.pixels.size()),
-                               out.pixels.data());
+    std::uint8_t* pixels = alloc(static_cast<int>(width), static_cast<int>(height));
+    if (pixels == nullptr) return false;
+    // stride * height is at most 2^30 (kMaxImageDimension).
+    hr = converter->CopyPixels(nullptr, stride, stride * height, pixels);
     if (FAILED(hr)) {
         LH_LOG_WARN("WIC CopyPixels failed");
-        out.pixels.clear();
         return false;
     }
     return true;
 }
 
 bool BgraToPng(const BgraImage& in, std::vector<std::uint8_t>& out_png) {
-    if (in.width <= 0 || in.height <= 0 || in.pixels.empty()) {
+    if (in.width <= 0 || in.height <= 0 ||
+        in.pixels.size() != static_cast<std::size_t>(in.width) * in.height * 4) {
         return false;
     }
-    if (in.width > kMaxImageDimension || in.height > kMaxImageDimension) {
+    return BgraToPng(in.pixels.data(), in.width, in.height, out_png);
+}
+
+bool BgraToPng(const std::uint8_t* pixels, int width, int height,
+               std::vector<std::uint8_t>& out_png) {
+    if (width <= 0 || height <= 0 || pixels == nullptr) {
+        return false;
+    }
+    if (width > kMaxImageDimension || height > kMaxImageDimension) {
         char buf[128];
         std::snprintf(buf, sizeof(buf),
                       "BgraToPng: rejecting oversized image %dx%d (cap=%d)",
-                      in.width, in.height, kMaxImageDimension);
+                      width, height, kMaxImageDimension);
         LH_LOG_WARN(buf);
         return false;
     }
@@ -162,18 +219,20 @@ bool BgraToPng(const BgraImage& in, std::vector<std::uint8_t>& out_png) {
     hr = frame_enc->Initialize(props.Get());
     if (FAILED(hr)) return false;
 
-    hr = frame_enc->SetSize(static_cast<UINT>(in.width), static_cast<UINT>(in.height));
+    hr = frame_enc->SetSize(static_cast<UINT>(width), static_cast<UINT>(height));
     if (FAILED(hr)) return false;
 
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    // A screenshot has no transparency: leaving the constant alpha channel
+    // out gives the compressor a quarter less to work through.
+    const bool opaque = IsOpaque(pixels, static_cast<std::size_t>(width) * height);
+    const WICPixelFormatGUID want = opaque ? GUID_WICPixelFormat24bppBGR
+                                           : GUID_WICPixelFormat32bppBGRA;
+    WICPixelFormatGUID fmt = want;
     hr = frame_enc->SetPixelFormat(&fmt);
-    if (FAILED(hr)) return false;
+    // The encoder may substitute a format; the bytes would not match it.
+    if (FAILED(hr) || !IsEqualGUID(fmt, want)) return false;
 
-    const UINT stride = static_cast<UINT>(in.width) * 4;
-    hr = frame_enc->WritePixels(
-        static_cast<UINT>(in.height), stride, static_cast<UINT>(in.pixels.size()),
-        const_cast<BYTE*>(in.pixels.data()));
-    if (FAILED(hr)) {
+    if (!WriteRows(frame_enc.Get(), pixels, width, height, opaque)) {
         LH_LOG_WARN("WIC WritePixels failed");
         return false;
     }
@@ -189,7 +248,11 @@ bool BgraToPng(const BgraImage& in, std::vector<std::uint8_t>& out_png) {
         LH_LOG_ERROR("GetHGlobalFromStream failed");
         return false;
     }
-    const SIZE_T size = ::GlobalSize(hg);
+    // GlobalSize is the allocation, which the stream grows ahead of the data.
+    STATSTG stat{};
+    hr = stream->Stat(&stat, STATFLAG_NONAME);
+    if (FAILED(hr)) return false;
+    const SIZE_T size = static_cast<SIZE_T>(stat.cbSize.QuadPart);
     auto* src = static_cast<const std::uint8_t*>(::GlobalLock(hg));
     if (src == nullptr) {
         LH_LOG_ERROR("GlobalLock on PNG buffer failed");

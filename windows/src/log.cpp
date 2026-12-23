@@ -85,6 +85,17 @@ std::size_t FormatLogLine(LogLevel                              level,
     return std::min<std::size_t>(written_unclamped, out_size - 1);
 }
 
+bool TraceEnabled() {
+    static const bool enabled = [] {
+        wchar_t value[8]{};
+        const DWORD n = ::GetEnvironmentVariableW(
+            L"LEVIATHAN_CLIPBOARD_HELPER_TRACE", value, 8);
+        // n >= 8: set, but longer than the buffer.
+        return n >= 8 || (n > 0 && !(n == 1 && value[0] == L'0'));
+    }();
+    return enabled;
+}
+
 void LogMessage(LogLevel level, std::string_view msg) {
     char line[2048];
     const std::size_t written = FormatLogLine(level,

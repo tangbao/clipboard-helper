@@ -36,6 +36,11 @@ public:
     // after each client connects (before reading the first request).
     void SetOnConnect(OnConnectHandler on_connect);
 
+    // Runs on the thread of Run() when a client is gone, before the next one is
+    // accepted. Frames queued for the old client are dropped by then, and
+    // SendFrame fails until there is a new one. Set before Run().
+    void SetOnDisconnect(std::function<void()> on_disconnect);
+
     // Runs the accept→serve loop until Stop() is called or the parent disappears.
     // Single-client at a time; reconnects after each disconnect.
     void Run();
@@ -57,7 +62,8 @@ public:
     // frame is queued, NOT that the parent has received it. Frames are
     // emitted to the wire in FIFO order so request replies stay paired with
     // their requests even when unsolicited frames are pushed concurrently.
-    bool SendFrame(const std::vector<std::uint8_t>& payload);
+    // Pass an rvalue for large frames; the buffer is queued as is.
+    bool SendFrame(std::vector<std::uint8_t> payload);
 
 private:
     enum class WaitResult {
@@ -84,26 +90,31 @@ private:
     // dance). Exits when stop_ is set and outbound_ drains.
     void WriterThreadMain();
 
-    // Pushes a frame onto outbound_ and wakes the writer thread. Returns
-    // false when stop_ is already set. Internal helper shared by SendFrame
-    // and ServeOneClient's reply path.
-    bool EnqueueOutbound(std::vector<std::uint8_t> payload);
+    // Pushes a frame for the given client onto outbound_ and wakes the writer
+    // thread. Returns false when stop_ is already set. Internal helper shared
+    // by SendFrame and ServeOneClient's reply path.
+    bool EnqueueOutbound(std::vector<std::uint8_t> payload, std::uint64_t client);
 
     std::wstring        pipe_name_;
     MessageHandler      handler_;
     OnConnectHandler    on_connect_;
+    std::function<void()> on_disconnect_;
     std::atomic<bool>   stop_{false};
 
     // Manual-reset event. CreateEvent failure leaves this NULL; Run() checks.
     HANDLE              stop_event_{nullptr};
+    // For overlapped I/O, kept because every frame takes two operations.
+    // read_event_ is for the thread in Run(), write_event_ goes with write_mu_.
+    HANDLE              read_event_{nullptr};
+    HANDLE              write_event_{nullptr};
 
     // Currently-active client pipe. Set inside ServeOneClient, cleared on
     // disconnect. Read by SendFrame via active_pipe_mu_ + write_mu_.
     HANDLE              active_pipe_{nullptr};
+    std::uint64_t       client_{0};   // counts connections; goes with active_pipe_
     std::mutex          active_pipe_mu_;
-    // Serializes all WriteFile calls onto active_pipe_. Held only by the
-    // writer thread (and the synchronous on-connect path inside Run()
-    // before active_pipe_ is published) so a frame is never split mid-bytes.
+    // Held by the writer thread from looking up active_pipe_ to the end of the
+    // frame, and by Run() to close the pipe, so no write meets a closed handle.
     std::mutex          write_mu_;
 
     // Outbound frame queue + writer thread. Decoupling pipe IO from request
@@ -112,7 +123,12 @@ private:
     // waiting for a synchronous reply that needs the STA worker. Every
     // unsolicited frame (CLIPBOARD_CHANGED, DATA_REQUEST, FILE_CHUNK_DATA)
     // and every request reply funnels through here.
-    std::deque<std::vector<std::uint8_t>> outbound_;
+    // A frame belongs to the client that was connected when it was queued.
+    struct Outbound {
+        std::uint64_t             client{0};
+        std::vector<std::uint8_t> payload;
+    };
+    std::deque<Outbound>                  outbound_;
     std::mutex                            outbound_mu_;
     std::condition_variable               outbound_cv_;
     std::thread                           writer_thread_;

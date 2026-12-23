@@ -61,6 +61,10 @@ std::vector<std::uint8_t> EncodeError(std::string_view message,
 // paths report size 0.
 std::vector<std::uint8_t> EncodeFileMetadata(std::uint32_t index,
                                              const std::wstring& full_path);
+// The same with a size the caller already knows.
+std::vector<std::uint8_t> EncodeFileMetadata(std::uint32_t index,
+                                             const std::wstring& full_path,
+                                             std::uint64_t       file_size);
 
 // Encode a FileMetadata sub-message for a CFSTR_FILEDESCRIPTORW-derived
 // virtual file. relative_path stays empty (no on-disk path) and size

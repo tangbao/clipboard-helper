@@ -35,6 +35,11 @@ struct VirtualFileSpec {
     std::uint64_t size{0};
     std::string   file_id;
     bool          is_directory{false};
+
+    bool operator==(const VirtualFileSpec& o) const {
+        return name == o.name && size == o.size && file_id == o.file_id &&
+               is_directory == o.is_directory;
+    }
 };
 
 }  // namespace leviathan::clipboard_helper

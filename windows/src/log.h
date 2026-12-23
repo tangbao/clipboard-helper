@@ -17,6 +17,12 @@ enum class LogLevel {
 
 void LogMessage(LogLevel level, std::string_view msg);
 
+// True when LEVIATHAN_CLIPBOARD_HELPER_TRACE is set to anything but "0" in
+// the environment. Guards the lines written for every file chunk or stream
+// read: during a paste they outnumber everything else in the log and each one
+// costs a file write plus an OutputDebugString.
+bool TraceEnabled();
+
 // FormatLogLine builds the textual log line that LogMessage would emit,
 // into the caller-supplied buffer. Pure: no I/O, no clock reads — `now`
 // and `pid` are passed in so tests can pin them.

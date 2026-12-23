@@ -65,6 +65,9 @@ Dispatcher::Dispatcher(StaWorker* sta, PipeServer* pipe)
         send_frame = [pipe](const std::vector<std::uint8_t>& frame) {
             return pipe->SendFrame(frame);
         };
+        pipe->SetOnDisconnect([this] {
+            chunk_provider_->FailAll("connection to the parent lost");
+        });
     }
     chunk_provider_ = std::make_unique<DispatcherChunkProvider>(std::move(send_frame));
 }
@@ -269,27 +272,25 @@ void Dispatcher::OnClipboardChanged() {
     // path or an IDataObject + lindex.
     if (snap.content_type == ClipboardContentType::Files) {
         if (!snap.virtual_files.empty()) {
-            std::vector<std::uint32_t> lindex;
-            lindex.reserve(snap.virtual_files.size());
-            for (const auto& v : snap.virtual_files) lindex.push_back(v.lindex);
-            UpdateVirtualFiles(snap.virtual_data_object, std::move(lindex));
+            UpdateVirtualFiles(snap.virtual_data_object, snap.virtual_files);
         } else {
-            UpdateFilePaths(snap.file_paths);
+            UpdateFilePaths(snap);
         }
     }
     const auto inner = EncodeClipboardData(snap);
-    const auto frame = EncodeClipboardEnvelope(HelperMessageType::ClipboardChanged, inner);
-    if (!pipe_->SendFrame(frame)) {
+    auto frame = EncodeClipboardEnvelope(HelperMessageType::ClipboardChanged, inner);
+    if (!pipe_->SendFrame(std::move(frame))) {
         LH_LOG_WARN("CLIPBOARD_CHANGED frame dropped: no active client");
     }
 }
 
-void Dispatcher::UpdateFilePaths(const std::vector<std::wstring>& paths) {
+void Dispatcher::UpdateFilePaths(ClipboardSnapshot& snap) {
+    snap.file_stats.clear();
+    snap.file_stats.reserve(snap.file_paths.size());
+    for (const auto& path : snap.file_paths) snap.file_stats.push_back(StatFile(path));
+
     std::lock_guard<std::mutex> lock(file_paths_mu_);
-    file_paths_.clear();
-    for (std::size_t i = 0; i < paths.size(); ++i) {
-        file_paths_[std::to_string(static_cast<std::uint64_t>(i))] = paths[i];
-    }
+    file_sources_.Report(snap.file_paths, snap.file_stats);
     // Releasing the previous virtual IDataObject (if any) is the
     // responsibility of UpdateVirtualFiles when the new snapshot is
     // virtual instead. When the new snapshot is physical, clear too.
@@ -300,17 +301,21 @@ void Dispatcher::UpdateFilePaths(const std::vector<std::wstring>& paths) {
     virtual_lindex_.clear();
 }
 
-void Dispatcher::UpdateVirtualFiles(void* data_object, std::vector<std::uint32_t> lindex_by_id) {
+void Dispatcher::UpdateVirtualFiles(void* data_object, const std::vector<VirtualFileEntry>& files) {
+    // Without a path, name and size are what tells one copy from another.
+    std::vector<std::wstring> known;
+    known.reserve(files.size());
+    for (const auto& file : files) known.push_back(file.name + L'|' + std::to_wstring(file.size));
     std::lock_guard<std::mutex> lock(file_paths_mu_);
     // A virtual snapshot supersedes any physical one — clear paths.
-    file_paths_.clear();
+    file_sources_.Clear(known);
     if (virtual_data_object_) {
         ReleaseDataObject(virtual_data_object_);
     }
     virtual_data_object_ = data_object;  // ownership transferred in
     virtual_lindex_.clear();
-    for (std::size_t i = 0; i < lindex_by_id.size(); ++i) {
-        virtual_lindex_[std::to_string(static_cast<std::uint64_t>(i))] = lindex_by_id[i];
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        virtual_lindex_[std::to_string(static_cast<std::uint64_t>(i))] = files[i].lindex;
     }
 }
 
@@ -321,11 +326,15 @@ std::vector<std::uint8_t> Dispatcher::Handle(const std::vector<std::uint8_t>& re
         return {};
     }
 
-    char log_buf[96];
-    std::snprintf(log_buf, sizeof(log_buf),
-                  "HelperMessage recv: type=%d, payload_size=%zu",
-                  static_cast<int>(in.type), request.size());
-    LH_LOG_INFO(log_buf);
+    const bool per_chunk = in.type == HelperMessageType::FileChunkRequest ||
+                           in.type == HelperMessageType::FileChunkData;
+    if (!per_chunk || TraceEnabled()) {
+        char log_buf[96];
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "HelperMessage recv: type=%d, payload_size=%zu",
+                      static_cast<int>(in.type), request.size());
+        LH_LOG_INFO(log_buf);
+    }
 
     switch (in.type) {
         case HelperMessageType::SetClipboard: {
@@ -403,12 +412,9 @@ std::vector<std::uint8_t> Dispatcher::Handle(const std::vector<std::uint8_t>& re
             }
             if (snap.content_type == ClipboardContentType::Files) {
                 if (!snap.virtual_files.empty()) {
-                    std::vector<std::uint32_t> lindex;
-                    lindex.reserve(snap.virtual_files.size());
-                    for (const auto& v : snap.virtual_files) lindex.push_back(v.lindex);
-                    UpdateVirtualFiles(snap.virtual_data_object, std::move(lindex));
+                    UpdateVirtualFiles(snap.virtual_data_object, snap.virtual_files);
                 } else {
-                    UpdateFilePaths(snap.file_paths);
+                    UpdateFilePaths(snap);
                 }
             }
             const auto inner = EncodeClipboardData(snap);
@@ -419,36 +425,28 @@ std::vector<std::uint8_t> Dispatcher::Handle(const std::vector<std::uint8_t>& re
             if (in.announcement_ptr == nullptr) {
                 return EncodeError("ANNOUNCE_DELAYED missing announcement payload");
             }
-            HandleAnnounceDelayed(
-                std::vector<std::uint8_t>(in.announcement_ptr,
-                                          in.announcement_ptr + in.announcement_len));
+            HandleAnnounceDelayed(in.announcement_ptr, in.announcement_len);
             return {};
         }
         case HelperMessageType::ProvideData: {
             if (in.provide_data_ptr == nullptr) {
                 return EncodeError("PROVIDE_DATA missing provide_data payload");
             }
-            HandleProvideData(
-                std::vector<std::uint8_t>(in.provide_data_ptr,
-                                          in.provide_data_ptr + in.provide_data_len));
+            HandleProvideData(in.provide_data_ptr, in.provide_data_len);
             return {};
         }
         case HelperMessageType::FileChunkRequest: {
             if (in.file_chunk_request_ptr == nullptr) {
                 return EncodeError("FILE_CHUNK_REQUEST missing file_chunk_request payload");
             }
-            HandleFileChunkRequest(
-                std::vector<std::uint8_t>(in.file_chunk_request_ptr,
-                                          in.file_chunk_request_ptr + in.file_chunk_request_len));
+            HandleFileChunkRequest(in.file_chunk_request_ptr, in.file_chunk_request_len);
             return {};
         }
         case HelperMessageType::FileChunkData: {
             if (in.file_chunk_data_ptr == nullptr) {
                 return EncodeError("FILE_CHUNK_DATA missing file_chunk_data payload");
             }
-            HandleFileChunkData(
-                std::vector<std::uint8_t>(in.file_chunk_data_ptr,
-                                          in.file_chunk_data_ptr + in.file_chunk_data_len));
+            HandleFileChunkData(in.file_chunk_data_ptr, in.file_chunk_data_len);
             return {};
         }
         case HelperMessageType::FileTransferProgress:
@@ -476,9 +474,9 @@ std::vector<std::uint8_t> Dispatcher::Handle(const std::vector<std::uint8_t>& re
     }
 }
 
-void Dispatcher::HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payload) {
+void Dispatcher::HandleAnnounceDelayed(const std::uint8_t* data, std::size_t len) {
     ParsedAnnouncement ann;
-    if (!ParseAnnouncement(sub_payload.data(), sub_payload.size(), ann)) {
+    if (!ParseAnnouncement(data, len, ann)) {
         LH_LOG_WARN("ANNOUNCE_DELAYED parse failed; dropping");
         return;
     }
@@ -540,16 +538,16 @@ void Dispatcher::HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payl
             return;
         }
 
-        IDataObject* dataobj = nullptr;
-        const HRESULT cr = CreateVirtualClipboardDataObject(std::move(specs),
-                                                            ann.transfer_id,
-                                                            chunk_provider_.get(),
-                                                            &dataobj);
-        if (FAILED(cr) || dataobj == nullptr) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf),
-                          "CreateVirtualClipboardDataObject failed: hr=0x%08lx", cr);
-            LH_LOG_WARN(buf);
+        // A peer announces its clipboard again after it reconnects. Nothing
+        // changed then, so leave the clipboard and the pastes reading from it
+        // alone. The id alone is not enough: it is derived from the paths.
+        const bool repeated = sta_->RunSync([this, &ann, &specs]() {
+            return outbound_data_object_ != nullptr &&
+                   outbound_transfer_id_ == ann.transfer_id && outbound_specs_ == specs &&
+                   ::OleIsCurrentClipboard(outbound_data_object_) == S_OK;
+        });
+        if (repeated) {
+            LH_LOG_INFO("ANNOUNCE_DELAYED Files: already on the clipboard, keeping it");
             return;
         }
 
@@ -564,11 +562,19 @@ void Dispatcher::HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payl
         // operations in the same STA work item closes that window because
         // the STA cannot dispatch WM_CLIPBOARDUPDATE while it's busy
         // executing this lambda. (Gemini code review #1, Phase 2.)
+        // Creating the object here as well keeps a CancelAll for the previous
+        // contents from making it stale before it is on the clipboard.
+        IDataObject* dataobj = nullptr;
         IDataObject* prev_outbound = nullptr;
         const HRESULT sr = sta_->RunSync(
-            [this, dataobj, &prev_outbound]() -> HRESULT {
+            [this, &dataobj, &prev_outbound, &ann, &specs]() -> HRESULT {
+                const HRESULT cr = CreateVirtualClipboardDataObject(
+                    specs, ann.transfer_id, chunk_provider_.get(), &dataobj);
+                if (FAILED(cr)) return cr;
                 const HRESULT hr = ::OleSetClipboard(dataobj);
                 if (FAILED(hr)) return hr;
+                outbound_transfer_id_ = ann.transfer_id;
+                outbound_specs_       = std::move(specs);
                 // OLE has AddRefed dataobj; record our retained ref and
                 // capture the prior outbound so the caller can release it
                 // outside the lambda (Release-on-STA-thread is fine but
@@ -583,10 +589,10 @@ void Dispatcher::HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payl
         if (FAILED(sr)) {
             char buf[96];
             std::snprintf(buf, sizeof(buf),
-                          "OleSetClipboard failed: hr=0x%08lx", sr);
+                          "publishing the virtual files failed: hr=0x%08lx", sr);
             LH_LOG_WARN(buf);
             // OLE didn't take and we never swapped; release our refcount.
-            sta_->RunSync([dataobj]() { dataobj->Release(); });
+            if (dataobj != nullptr) sta_->RunSync([dataobj]() { dataobj->Release(); });
             return;
         }
 
@@ -629,9 +635,9 @@ void Dispatcher::HandleAnnounceDelayed(const std::vector<std::uint8_t>& sub_payl
     LH_LOG_INFO(buf);
 }
 
-void Dispatcher::HandleProvideData(const std::vector<std::uint8_t>& sub_payload) {
+void Dispatcher::HandleProvideData(const std::uint8_t* data, std::size_t len) {
     ParsedProvideData pd;
-    if (!ParseProvideData(sub_payload.data(), sub_payload.size(), pd)) {
+    if (!ParseProvideData(data, len, pd)) {
         LH_LOG_WARN("PROVIDE_DATA parse failed; dropping");
         return;
     }
@@ -755,8 +761,10 @@ void Dispatcher::OnRenderFormat(unsigned int format, bool cache_only) {
                 return;
             }
             const DWORD remaining = kRenderTimeoutMs - elapsed;
-            const DWORD wait_result = ::MsgWaitForMultipleObjects(
-                1, &render_event_, FALSE, remaining, QS_ALLINPUT);
+            // MWMO_INPUTAVAILABLE: a chunk wait may have left messages behind
+            // that were seen but not handled.
+            const DWORD wait_result = ::MsgWaitForMultipleObjectsEx(
+                1, &render_event_, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (wait_result == WAIT_OBJECT_0) {
                 break;
             }
@@ -868,9 +876,9 @@ constexpr std::uint32_t kMaxChunkSize     = 4   * 1024 * 1024;  // 4 MiB hard ca
 
 }  // namespace
 
-void Dispatcher::HandleFileChunkRequest(const std::vector<std::uint8_t>& sub_payload) {
+void Dispatcher::HandleFileChunkRequest(const std::uint8_t* data, std::size_t len) {
     ParsedFileChunkRequest req;
-    if (!ParseFileChunkRequest(sub_payload.data(), sub_payload.size(), req)) {
+    if (!ParseFileChunkRequest(data, len, req)) {
         LH_LOG_WARN("FILE_CHUNK_REQUEST parse failed; dropping");
         return;
     }
@@ -879,35 +887,47 @@ void Dispatcher::HandleFileChunkRequest(const std::vector<std::uint8_t>& sub_pay
     if (want > kMaxChunkSize) want = kMaxChunkSize;
 
     // Resolve file_id. Two backing kinds:
-    //   - Physical: file_paths_ has an absolute Win32 path. Read off disk
-    //     from any thread.
+    //   - Physical: file_sources_ has the local file. Read off disk
+    //     from any thread. Asked first: a transfer that began with a local
+    //     file stays with it when virtual files are copied meanwhile.
     //   - Virtual: virtual_data_object_ + virtual_lindex_. Must call
     //     IDataObject::GetData on the STA thread.
-    std::wstring path;
+    FileSources::Chunk chunk;
+    if (file_sources_.Read(req.transfer_id, req.file_id, req.offset, want, chunk)) {
+        if (proto::IsSourceChanged(chunk.error)) {
+            char line[160];
+            std::snprintf(line, sizeof(line), "FILE_CHUNK_REQUEST: file_id=%.40s offset=%llu: %.60s",
+                          req.file_id.c_str(), static_cast<unsigned long long>(req.offset),
+                          chunk.error.c_str());
+            LH_LOG_WARN(line);
+        }
+        auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
+                                         chunk.data, chunk.size, chunk.is_last, chunk.error);
+        if (!pipe_->SendFrame(std::move(frame))) {
+            LH_LOG_WARN("FILE_CHUNK_REQUEST: FILE_CHUNK_DATA send failed (no active client)");
+        }
+        return;
+    }
+
     void*        vdo = nullptr;
     std::uint32_t vlindex = 0;
     bool is_virtual = false;
     {
         std::lock_guard<std::mutex> lock(file_paths_mu_);
-        auto it = file_paths_.find(req.file_id);
-        if (it != file_paths_.end()) {
-            path = it->second;
-        } else {
-            auto vit = virtual_lindex_.find(req.file_id);
-            if (vit != virtual_lindex_.end() && virtual_data_object_ != nullptr) {
-                vdo        = virtual_data_object_;
-                vlindex    = vit->second;
-                is_virtual = true;
-                // Pin the IDataObject under the lock so a concurrent
-                // UpdateVirtualFiles (firing from OnClipboardChanged on
-                // the STA thread) cannot Release it out from under the
-                // RunSync lambda we are about to schedule. We Release
-                // our extra reference after the lambda returns.
-                AddRefDataObject(vdo);
-            }
+        auto vit = virtual_lindex_.find(req.file_id);
+        if (vit != virtual_lindex_.end() && virtual_data_object_ != nullptr) {
+            vdo        = virtual_data_object_;
+            vlindex    = vit->second;
+            is_virtual = true;
+            // Pin the IDataObject under the lock so a concurrent
+            // UpdateVirtualFiles (firing from OnClipboardChanged on
+            // the STA thread) cannot Release it out from under the
+            // RunSync lambda we are about to schedule. We Release
+            // our extra reference after the lambda returns.
+            AddRefDataObject(vdo);
         }
     }
-    if (!is_virtual && path.empty()) {
+    if (!is_virtual) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "FILE_CHUNK_REQUEST: unknown file_id=%s", req.file_id.c_str());
         LH_LOG_WARN(buf);
@@ -917,87 +937,31 @@ void Dispatcher::HandleFileChunkRequest(const std::vector<std::uint8_t>& sub_pay
         return;
     }
 
-    if (is_virtual) {
-        std::vector<std::uint8_t> buf;
-        bool is_last = false;
-        const std::uint64_t offset = req.offset;
-        const std::uint32_t want_size = want;
-        const bool ok = sta_->RunSync([vdo, vlindex, offset, want_size, &buf, &is_last]() {
-            return ReadVirtualFileChunk(vdo, vlindex, offset, want_size, buf, is_last);
-        });
-        // Release the AddRef we took inside file_paths_mu_. After this
-        // line `vdo` is invalid for use; the in-flight read has already
-        // completed inside the lambda.
-        ReleaseDataObject(vdo);
-        if (!ok) {
-            const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                                   nullptr, 0, true, "virtual file read failed");
-            (void)pipe_->SendFrame(frame);
-            return;
-        }
-        const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                               buf.data(), buf.size(), is_last, {});
-        (void)pipe_->SendFrame(frame);
-        return;
-    }
-
-    // Open shared-read so concurrent paste/preview operations on the same
-    // file don't lock us out. CreateFileW + ReadFile is simpler than
-    // std::ifstream for Win32 paths (handles >MAX_PATH after manifesto and
-    // wide chars natively).
-    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             nullptr, OPEN_EXISTING,
-                             FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "FILE_CHUNK_REQUEST: CreateFileW failed: lastError=%lu", ::GetLastError());
-        LH_LOG_WARN(buf);
-        const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                               nullptr, 0, true, "open failed");
-        (void)pipe_->SendFrame(frame);
-        return;
-    }
-
-    LARGE_INTEGER seek{};
-    seek.QuadPart = static_cast<LONGLONG>(req.offset);
-    if (!::SetFilePointerEx(h, seek, nullptr, FILE_BEGIN)) {
-        ::CloseHandle(h);
-        const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                               nullptr, 0, true, "seek failed");
-        (void)pipe_->SendFrame(frame);
-        return;
-    }
-
-    std::vector<std::uint8_t> buf(want);
-    DWORD got = 0;
-    const BOOL ok = ::ReadFile(h, buf.data(), want, &got, nullptr);
+    std::vector<std::uint8_t> buf;
+    bool is_last = false;
+    const std::uint64_t offset = req.offset;
+    const std::uint32_t want_size = want;
+    const bool ok = sta_->RunSync([vdo, vlindex, offset, want_size, &buf, &is_last]() {
+        return ReadVirtualFileChunk(vdo, vlindex, offset, want_size, buf, is_last);
+    });
+    // Release the AddRef we took inside file_paths_mu_. After this
+    // line `vdo` is invalid for use; the in-flight read has already
+    // completed inside the lambda.
+    ReleaseDataObject(vdo);
     if (!ok) {
-        ::CloseHandle(h);
         const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                               nullptr, 0, true, "read failed");
+                                               nullptr, 0, true, "virtual file read failed");
         (void)pipe_->SendFrame(frame);
         return;
     }
-
-    // is_last when ReadFile returned fewer bytes than requested (i.e. we
-    // hit EOF). This is exactly the macOS helper's convention so the Go
-    // FileChunkReader call boundary stays identical.
-    const bool is_last = (got < want);
-    buf.resize(got);
-
-    const auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                           buf.data(), buf.size(), is_last, {});
-    if (!pipe_->SendFrame(frame)) {
-        LH_LOG_WARN("FILE_CHUNK_REQUEST: FILE_CHUNK_DATA send failed (no active client)");
-    }
-    ::CloseHandle(h);
+    auto frame = EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
+                                     buf.data(), buf.size(), is_last, {});
+    (void)pipe_->SendFrame(std::move(frame));
 }
 
-void Dispatcher::HandleFileChunkData(const std::vector<std::uint8_t>& sub_payload) {
+void Dispatcher::HandleFileChunkData(const std::uint8_t* data, std::size_t len) {
     ParsedFileChunkData chunk;
-    if (!ParseFileChunkData(sub_payload.data(), sub_payload.size(), chunk)) {
+    if (!ParseFileChunkData(data, len, chunk)) {
         LH_LOG_WARN("FILE_CHUNK_DATA parse failed; dropping");
         return;
     }

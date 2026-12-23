@@ -18,7 +18,9 @@
 //     → WIC encode PNG
 //     → client receives PNG bytes
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace leviathan::clipboard_helper {
@@ -33,9 +35,18 @@ struct BgraImage {
 // Returns false on any WIC error (invalid PNG, OOM, etc.).
 bool PngToBgra(const std::uint8_t* data, std::size_t len, BgraImage& out);
 
+// Same decode, into memory the caller provides. `alloc` receives the image
+// size and returns room for width * height * 4 bytes, or nullptr to give up.
+// It is called at most once, before any pixel is written.
+using PixelAllocator = std::function<std::uint8_t*(int width, int height)>;
+bool DecodeToBgra(const std::uint8_t* data, std::size_t len, const PixelAllocator& alloc);
+
 // Encode a top-down 32bpp BGRA bitmap as PNG. The output buffer is
 // resized to fit. Returns false on any WIC error.
+// Fully opaque images are written as 24bpp RGB, others as 32bpp RGBA.
 bool BgraToPng(const BgraImage& in, std::vector<std::uint8_t>& out_png);
+bool BgraToPng(const std::uint8_t* pixels, int width, int height,
+               std::vector<std::uint8_t>& out_png);
 
 // Release the cached IWICImagingFactory pointer for the calling thread.
 // Must be called *before* OleUninitialize on that thread, otherwise the

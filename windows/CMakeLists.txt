@@ -48,6 +48,7 @@ add_executable(leviathan-clipboard-helper
     src/proto_wire.cpp
     src/dispatch.cpp
     src/chunk_provider.cpp
+    src/file_source.cpp
     src/dispatch_codec.cpp
     src/sta_worker.cpp
     src/work_queue.cpp
@@ -102,4 +103,5 @@ option(LH_BUILD_TESTS "Build clipboard-helper unit tests" ON)
 if(LH_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+    add_subdirectory(bench)
 endif()

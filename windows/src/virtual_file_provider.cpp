@@ -4,9 +4,12 @@
                         // CFSTR_PERFORMEDDROPEFFECT, FILE_ATTRIBUTE_*
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
 #include <new>
 
 #include "clipboard_ops.h"   // GetCfFileDescriptor / GetCfFileContents
@@ -175,18 +178,74 @@ private:
 
 // ─── VirtualFileStream (IStream) ─────────────────────────────────────────
 
+// Read-ahead. Every chunk is a round trip to another machine, so asking for
+// one at a time caps a paste at chunk size / latency. Once a consumer has read
+// twice in a row without a gap, keep kReadAheadDepth requests outstanding
+// (the depth the macOS helper uses). Peers answer at most 1 MiB per request.
+constexpr std::size_t   kReadAheadDepth    = 4;
+constexpr std::uint32_t kReadAheadMinBlock = 256 * 1024;
+constexpr std::uint32_t kReadAheadMaxBlock = 1024 * 1024;
+// The parent gives every request 30 s from the moment it is sent, and requests
+// in flight together share the link. Read ahead only while one block takes
+// less than this, so that the last of kReadAheadDepth still arrives in time.
+constexpr std::uint64_t kReadAheadSlowMs = 3000;
+// Read-ahead that keeps failing while direct reads work is switched off.
+constexpr int kReadAheadMaxRefusals = 3;
+
+// Reads begun on this thread. A change during a wait means that another
+// stream's Read ran nested in it.
+thread_local std::uint64_t t_reads = 0;
+
+// What the streams of one data object know together. A paste of many small
+// files opens them one after the other, so the next one has received nothing
+// itself when the link goes down. Used on the STA thread only.
+struct PasteProgress {
+    std::uint64_t id{0};            // ChunkTicket::paste, never 0
+    std::uint64_t chunks{0};        // received so far, by any stream
+    std::uint64_t last_ms{0};       // when the last one arrived
+    // Its last byte, which the peer was able to serve. Not its first: a
+    // request for offset 0 starts a transfer on the serving side.
+    std::string   file_id;
+    std::uint64_t offset{0};
+
+    void Note(const std::string& id, std::uint64_t end, std::uint64_t now) {
+        ++chunks;
+        last_ms = now;
+        file_id = id;
+        offset  = end - 1;
+    }
+    // Whether a failure at `since` interrupted something.
+    bool Live(std::uint64_t since, std::uint64_t budget_ms) const {
+        return chunks > 0 && since < last_ms + budget_ms;
+    }
+};
+
+std::shared_ptr<PasteProgress> NewPaste() {
+    static std::atomic<std::uint64_t> last{0};
+    auto paste = std::make_shared<PasteProgress>();
+    paste->id = ++last;
+    return paste;
+}
+
 class VirtualFileStream final : public IStream {
 public:
     VirtualFileStream(std::string   transfer_id,
                       std::string   file_id,
                       std::wstring  display_name,
                       std::uint64_t size,
-                      ChunkProvider* provider)
+                      ChunkProvider* provider,
+                      const RetryPolicy& retry,
+                      std::shared_ptr<PasteProgress> paste,
+                      std::uint64_t epoch)
         : transfer_id_(std::move(transfer_id)),
           file_id_(std::move(file_id)),
           display_name_(std::move(display_name)),
           size_(size),
-          provider_(provider) {}
+          provider_(provider),
+          retry_(retry),
+          paste_(std::move(paste)),
+          epoch_(epoch),
+          began_(provider->Sequence()) {}
 
     // ── IUnknown ────────────────────────────────────────────────────────
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -212,7 +271,7 @@ public:
 
     // ── ISequentialStream ───────────────────────────────────────────────
     HRESULT STDMETHODCALLTYPE Read(void* pv, ULONG cb, ULONG* pcbRead) override {
-        {
+        if (TraceEnabled()) {
             char buf[160];
             std::snprintf(buf, sizeof(buf),
                           "[trace] VirtualFileStream::Read file_id=%s cb=%lu pos=%llu size=%llu",
@@ -228,6 +287,9 @@ public:
         if (cb == 0) {
             return S_OK;
         }
+        // A file that changed under the transfer cannot be completed by
+        // reading some other part of it, so this survives a Seek.
+        if (FAILED(failed_)) return failed_;
         if (pos_ >= size_) {
             // FreeRDP convention: short/EOF read returns S_FALSE so the
             // shell copy engine can distinguish "no more bytes" from
@@ -253,38 +315,109 @@ public:
         reading_ = true;
         struct ReadingResetter { bool* flag; ~ReadingResetter() { *flag = false; } }
             resetter{&reading_};
+        ++t_reads;
+        // CancelAll wakes waits and pauses only; this catches a stream that
+        // was between two reads when the clipboard moved on.
+        if (provider_->CancelEpoch() != epoch_) return End(STG_E_REVERTED, want);
+        Outage outage;
 
+        // A block counts as sequential when it starts where the previous
+        // read ended. The first read never does: small files and header
+        // probes must not trigger requests nobody asked for.
+        const bool sequential = has_read_ && pos_ == last_end_;
+        if (!sequential && !blocks_.empty()) {
+            // Random access. Blocks already requested stay usable, but no
+            // new ones are started for this stream.
+            read_ahead_ok_ = false;
+        }
+        if (sequential) FillReadAhead(want);
+
+        const std::uint64_t start = pos_;
+        ULONG copied = 0;
+        while (copied < want) {
+            auto it = FindBlock(pos_);
+            if (it == blocks_.end()) break;
+            Block& block = it->second;
+            if (block.request) {
+                bool last = false;
+                std::uint64_t wait_start = provider_->NowMs();
+                const HRESULT block_hr = block.request->Wait(block.data, last);
+                wait_start += block.request->WaitedMs();
+                block.request.reset();
+                // Direct reads take over and measure again.
+                if (provider_->NowMs() - wait_start > kReadAheadSlowMs) link_fast_ = false;
+                if (EndsStream(block_hr)) {
+                    blocks_.erase(it);
+                    // Nothing is reported as read, so do not advance.
+                    pos_ = start;
+                    return End(block_hr, want);
+                }
+                if (FAILED(block_hr) || block.data.empty()) {
+                    // Read-ahead must not make a paste less reliable: ask
+                    // again, directly, and let that result decide. The
+                    // other blocks go first, or the retry would have to
+                    // share the link with them; those that arrive are kept.
+                    blocks_.erase(it);
+                    read_ahead_failed_ = true;
+                    link_fast_ = false;
+                    outage.down  = true;
+                    outage.since = wait_start;
+                    const HRESULT drain_hr = DrainReadAhead(outage);
+                    if (FAILED(drain_hr)) {
+                        pos_ = start;
+                        return End(drain_hr, want);
+                    }
+                    break;
+                }
+                if (block.data.size() > block.size) block.data.resize(block.size);
+                // The peer caps replies below our block size: go back to
+                // asking for exactly what is needed.
+                if (block.data.size() < block.size) read_ahead_ok_ = false;
+                block.size = static_cast<std::uint32_t>(block.data.size());
+                paste_->Note(file_id_, it->first + block.size, provider_->NowMs());
+                // Wait() pumped messages; look the block up again.
+                continue;
+            }
+            const std::size_t skip = static_cast<std::size_t>(pos_ - it->first);
+            const ULONG n = static_cast<ULONG>(
+                std::min<std::size_t>(block.data.size() - skip, want - copied));
+            std::memcpy(static_cast<std::uint8_t*>(pv) + copied, block.data.data() + skip, n);
+            copied += n;
+            pos_   += n;
+            if (skip + n == block.data.size()) blocks_.erase(it);
+            FillReadAhead(want);
+        }
+        if (copied > 0) {
+            has_read_ = true;
+            last_end_ = pos_;
+            if (pcbRead != nullptr) *pcbRead = copied;
+            return (pos_ >= size_) ? S_FALSE : S_OK;
+        }
+
+        // Offset 0 may start a new version of the file on the serving side, so
+        // nothing that was asked for before goes with it.
+        if (pos_ == 0) blocks_.clear();
+        // Stop where a kept block begins: its bytes are here already.
+        std::uint32_t ask = want;
+        if (const auto next = blocks_.upper_bound(pos_); next != blocks_.end()) {
+            ask = static_cast<std::uint32_t>(std::min<std::uint64_t>(ask, next->first - pos_));
+        }
         std::vector<std::uint8_t> chunk;
         bool is_last = false;
-        const HRESULT hr = provider_->FetchChunk(transfer_id_, file_id_,
-                                                  pos_, want, chunk, is_last);
-        if (FAILED(hr)) {
-            // Provider failed (timeout / peer error / cancellation).  Log so
-            // the operator can correlate Explorer's paste-abort dialog with
-            // the upstream cause; the helper would otherwise return silently
-            // and Explorer's UI just says "couldn't be copied" with no detail.
-            //
-            // STG_E_REVERTED, E_ABORT, E_FAIL all have defined IStream::Read
-            // semantics on the consumer side and the shell copy engine
-            // respects them — propagating the upstream hr as-is is the right
-            // call.
-            char buf[192];
-            std::snprintf(buf, sizeof(buf),
-                          "VirtualFileStream::Read: FetchChunk failed hr=0x%08lx "
-                          "(file_id=%s offset=%llu want=%u) — propagating to caller",
-                          static_cast<unsigned long>(hr),
-                          file_id_.c_str(),
-                          static_cast<unsigned long long>(pos_),
-                          want);
-            LH_LOG_WARN(buf);
-            return hr;
-        }
+        std::uint64_t fetch_ms = 0;
+        const HRESULT hr = FetchDirect(ask, outage, chunk, is_last, fetch_ms);
+        // STG_E_REVERTED, E_ABORT, E_FAIL all have defined IStream::Read
+        // semantics on the consumer side and the shell copy engine
+        // respects them — propagating the upstream hr as-is is the right
+        // call.
+        if (EndsStream(hr)) return End(hr, ask);
+        if (FAILED(hr)) return hr;
 
         // Defensive clamp: a buggy ChunkProvider must never let us write
         // past the caller's buffer (`pv` is sized for `cb` bytes). `want`
-        // is already ≤ cb, so capping at `want` doubles as the buffer cap.
+        // is already ≤ cb, so capping at `ask` ≤ `want` doubles as the buffer cap.
         const ULONG got = static_cast<ULONG>(
-            std::min<std::size_t>(chunk.size(), static_cast<std::size_t>(want)));
+            std::min<std::size_t>(chunk.size(), static_cast<std::size_t>(ask)));
 
         // Silent-truncation defense.  If the provider returned success but
         // an empty chunk while there were supposed to be bytes left
@@ -299,13 +432,13 @@ public:
         // Failing the read loudly is strictly better than producing a
         // wrong-content file: the operator sees an error dialog instead of
         // discovering corruption later.
-        if (got == 0 && want > 0) {
+        if (got == 0) {
             char buf[224];
             std::snprintf(buf, sizeof(buf),
                           "VirtualFileStream::Read: provider returned empty chunk "
                           "while %u bytes were still expected (file_id=%s pos=%llu size=%llu is_last=%d) — "
                           "returning E_FAIL to avoid silent truncation",
-                          want, file_id_.c_str(),
+                          ask, file_id_.c_str(),
                           static_cast<unsigned long long>(pos_),
                           static_cast<unsigned long long>(size_),
                           is_last ? 1 : 0);
@@ -317,6 +450,14 @@ public:
         if (got > 0) {
             std::memcpy(pv, chunk.data(), got);
             pos_ += got;
+            received_ = true;
+            if (pos_ == got) began_ = provider_->Sequence();  // read at offset 0
+            paste_->Note(file_id_, pos_, provider_->NowMs());
+            has_read_ = true;
+            last_end_ = pos_;
+            // Time for one block at this rate. Counting the round trip as
+            // transfer time errs on the slow side.
+            link_fast_ = fetch_ms * ReadAheadBlock(want) / got < kReadAheadSlowMs;
         }
         if (pcbRead != nullptr) *pcbRead = got;
         // EOF detection by stream POSITION, not chunk length.  Returning
@@ -345,7 +486,7 @@ public:
     HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER dlibMove,
                                    DWORD dwOrigin,
                                    ULARGE_INTEGER* plibNewPosition) override {
-        {
+        if (TraceEnabled()) {
             char buf[160];
             std::snprintf(buf, sizeof(buf),
                           "[trace] VirtualFileStream::Seek file_id=%s move=%lld origin=%lu pos=%llu",
@@ -490,17 +631,272 @@ public:
                                                             file_id_,
                                                             display_name_,
                                                             size_,
-                                                            provider_);
+                                                            provider_,
+                                                            retry_,
+                                                            paste_,
+                                                            epoch_);
         if (clone == nullptr) {
             *ppstm = nullptr;
             return E_OUTOFMEMORY;
         }
-        clone->pos_ = pos_;
+        clone->pos_    = pos_;
+        clone->began_  = began_;
+        clone->failed_ = failed_;
         *ppstm = clone;
         return S_OK;
     }
 
 private:
+    // One read-ahead request, keyed in blocks_ by its file offset. `request`
+    // is reset once `data` holds the reply, `size` bytes of it; a block whose
+    // reply never came must be erased, not kept without data.
+    struct Block {
+        std::uint32_t                 size{0};
+        std::unique_ptr<ChunkRequest> request;
+        std::vector<std::uint8_t>     data;
+    };
+    using BlockMap = std::map<std::uint64_t, Block>;
+
+    // The block containing `pos`, or end().
+    BlockMap::iterator FindBlock(std::uint64_t pos) {
+        auto it = blocks_.upper_bound(pos);
+        if (it == blocks_.begin()) return blocks_.end();
+        --it;
+        return pos < it->first + it->second.size ? it : blocks_.end();
+    }
+
+    static std::uint32_t ReadAheadBlock(std::uint32_t want) {
+        return std::min(std::max(want, kReadAheadMinBlock), kReadAheadMaxBlock);
+    }
+
+    // The time since which this stream has received nothing.
+    struct Outage {
+        bool          down{false};
+        std::uint64_t since{0};
+    };
+
+    // Results that no retry can change: the clipboard moved on, the helper is
+    // stopping, or the file changed.
+    static bool EndsStream(HRESULT hr) {
+        return hr == STG_E_REVERTED || hr == E_ABORT || hr == kSourceChangedHr;
+    }
+
+    HRESULT End(HRESULT hr, std::uint32_t want) {
+        if (hr == kSourceChangedHr) {
+            failed_ = hr;
+            blocks_.clear();
+        }
+        LogFetchFailure(hr, want);
+        return hr;
+    }
+
+    // Waits for every outstanding block and drops the failed ones. Fails only
+    // when the stream itself is over.
+    HRESULT DrainReadAhead(Outage& outage) {
+        for (auto it = blocks_.begin(); it != blocks_.end();) {
+            Block& block = it->second;
+            if (block.request) {
+                if (provider_->NowMs() - outage.since >= retry_.budget_ms) {
+                    it = blocks_.erase(it);
+                    continue;
+                }
+                bool last = false;
+                const HRESULT hr = block.request->Wait(block.data, last);
+                block.request.reset();
+                if (FAILED(hr) || block.data.empty()) {
+                    it = blocks_.erase(it);
+                    if (EndsStream(hr)) return hr;
+                    continue;
+                }
+                outage.since = provider_->NowMs();
+                if (block.data.size() > block.size) block.data.resize(block.size);
+                block.size = static_cast<std::uint32_t>(block.data.size());
+                paste_->Note(file_id_, it->first + block.size, outage.since);
+            }
+            ++it;
+        }
+        return S_OK;
+    }
+
+    // Asks again for a byte that arrived before. S_OK if the peer answers for
+    // it, S_FALSE if not, or a result that ends the stream. `clock` is moved by
+    // the time spent waiting for an older request.
+    HRESULT ProbeLink(std::uint64_t& clock) {
+        std::vector<std::uint8_t> byte;
+        bool last = false;
+        // Copies: the call pumps messages, and a sibling may move paste_ on.
+        const std::string   file_id = paste_->file_id;
+        const std::uint64_t offset  = paste_->offset;
+        ChunkTicket ticket{paste_->id};
+        const HRESULT hr = provider_->FetchFor(ticket, transfer_id_, file_id, offset, 1, byte, last);
+        clock += ticket.waited_ms;
+        // That file changing ends its own stream. The answer did arrive.
+        if (hr == kSourceChangedHr) return S_OK;
+        if (EndsStream(hr)) return hr;
+        if (FAILED(hr) || byte.empty()) return S_FALSE;
+        paste_->Note(file_id, offset + 1, provider_->NowMs());
+        return S_OK;
+    }
+
+    // Fetches at pos_, asking again as RetryPolicy allows. Success may be an
+    // empty chunk only if the peer says the file ends here. `fetch_ms` is the
+    // duration of the attempt that worked.
+    //
+    // A stream that has received something waits out the whole budget. One
+    // that has not does so only while the paste as a whole is interrupted:
+    // before each retry it looks whether other files get through, and a retry
+    // that fails although they do counts against this file.
+    HRESULT FetchDirect(std::uint32_t want, Outage& outage, std::vector<std::uint8_t>& chunk,
+                        bool& is_last, std::uint64_t& fetch_ms) {
+        DWORD pause    = retry_.first_pause_ms;
+        int   failures = 0;
+        int   refused  = 0;      // retries that failed with the link up
+        bool  link_up  = false;  // seen right before this attempt
+        bool  held     = false;
+        std::uint64_t clock = outage.since;  // the budget counts from here
+        for (;;) {
+            if (provider_->CancelEpoch() != epoch_) return STG_E_REVERTED;
+            const std::uint64_t reads = t_reads;
+            ChunkTicket ticket{paste_->id, began_};
+            std::uint64_t start = provider_->NowMs();
+            HRESULT hr = provider_->FetchFor(ticket, transfer_id_, file_id_, pos_, want, chunk, is_last);
+            const std::uint64_t now = provider_->NowMs();
+            start += ticket.waited_ms;
+            if (SUCCEEDED(hr) && (!chunk.empty() || is_last)) {
+                fetch_ms = now - start;
+                if (!chunk.empty()) NoteDirectSuccess(failures, outage, now);
+                return hr;
+            }
+            if (EndsStream(hr) || hr == E_INVALIDARG) return hr;
+            if (SUCCEEDED(hr)) hr = E_FAIL;
+
+            if (!outage.down) {
+                outage.down  = true;
+                outage.since = start;
+                clock        = start;
+            } else {
+                clock += ticket.waited_ms;
+            }
+            if (++failures == 1) LogOutage("interrupted", now - outage.since);
+            if (link_up) ++refused;
+            const bool live = received_ || paste_->Live(outage.since, retry_.budget_ms);
+            const std::uint64_t budget  = live ? retry_.budget_ms : retry_.fresh_budget_ms;
+            const std::uint64_t elapsed = now - clock;
+            if (elapsed >= budget || (!live && failures > retry_.fresh_retries)
+                || (link_up && refused >= retry_.fresh_retries)) {
+                // Another stream read inside this attempt's message pump and
+                // may have kept it from returning for that stream's whole
+                // budget. The result is stale then, so look once more.
+                if (t_reads == reads || held) {
+                    LogOutage("given up", now - outage.since);
+                    return hr;
+                }
+                held = true;
+                continue;
+            }
+            const std::uint64_t chunks = paste_->chunks;
+            const HRESULT pause_hr = provider_->Pause(
+                static_cast<DWORD>(std::min<std::uint64_t>(pause, budget - elapsed)), epoch_);
+            if (EndsStream(pause_hr)) return pause_hr;
+            if (pause_hr != S_OK) {
+                LogOutage("given up", now - outage.since);
+                return hr;
+            }
+            pause = std::min(pause * 2, retry_.max_pause_ms);
+
+            link_up = false;
+            if (received_ || !live) continue;
+            if (paste_->chunks != chunks) {
+                link_up = true;
+            } else if (now - start < retry_.fresh_budget_ms) {
+                // Not after an attempt that ran into the timeout: the probe
+                // would most likely take as long, and out of the same budget.
+                const HRESULT probe_hr = ProbeLink(clock);
+                if (EndsStream(probe_hr)) return probe_hr;
+                link_up = probe_hr == S_OK;
+            }
+            if (link_up) clock = provider_->NowMs();
+        }
+    }
+
+    // Tells an interruption from a peer that cannot serve several requests at
+    // once: there, only read-ahead fails and asking directly works at once.
+    void NoteDirectSuccess(int failures, const Outage& outage, std::uint64_t now) {
+        if (failures > 0) {
+            LogOutage("resumed", now - outage.since);
+            read_ahead_refusals_ = 0;
+        } else if (read_ahead_failed_ && ++read_ahead_refusals_ >= kReadAheadMaxRefusals) {
+            read_ahead_ok_ = false;
+        }
+        read_ahead_failed_ = false;
+    }
+
+    // Top up the outstanding blocks from pos_ on. They fill the gaps between
+    // the ones that are there, which a failed block leaves behind, and never
+    // overlap them: the parent rejects a duplicate of a pending request.
+    void FillReadAhead(std::uint32_t want) {
+        if (!read_ahead_ok_ || !link_fast_) return;
+        const std::uint32_t block_size = ReadAheadBlock(want);
+        const auto current = FindBlock(pos_);
+        std::uint64_t next = current == blocks_.end() ? pos_ : current->first + current->second.size;
+        while (blocks_.size() < kReadAheadDepth && next < size_) {
+            const auto following = blocks_.lower_bound(next);
+            const std::uint64_t gap_end = following == blocks_.end() ? size_ : following->first;
+            if (gap_end == next) {
+                next += following->second.size;
+                continue;
+            }
+            Block block;
+            block.size = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(block_size, gap_end - next));
+            block.request = provider_->StartFor({paste_->id, began_}, transfer_id_, file_id_, next, block.size);
+            if (!block.request) {
+                // Unsupported or not sent; the next direct read tells.
+                read_ahead_failed_ = true;
+                link_fast_ = false;
+                return;
+            }
+            const std::uint64_t offset = next;
+            next += block.size;
+            blocks_.emplace(offset, std::move(block));
+        }
+    }
+
+    void LogFetchFailure(HRESULT hr, std::uint32_t want) const {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "VirtualFileStream::Read: FetchChunk failed hr=0x%08lx "
+                      "(file_id=%s offset=%llu want=%u) — propagating to caller",
+                      static_cast<unsigned long>(hr),
+                      file_id_.c_str(),
+                      static_cast<unsigned long long>(pos_),
+                      want);
+        LH_LOG_WARN(buf);
+    }
+
+    // One line when an interruption is noticed and one when it ends.
+    void LogOutage(const char* what, std::uint64_t ms) const {
+        char buf[288];
+        std::snprintf(buf, sizeof(buf),
+                      "VirtualFileStream: transfer %s (file_id=%.40s offset=%llu size=%llu after %llu ms)"
+                      " last error: %.96s",
+                      what, file_id_.c_str(),
+                      static_cast<unsigned long long>(pos_),
+                      static_cast<unsigned long long>(size_),
+                      static_cast<unsigned long long>(ms),
+                      provider_->LastError().c_str());
+        LH_LOG_WARN(buf);
+    }
+
+    BlockMap      blocks_;
+    bool          read_ahead_ok_{true};   // cleared for good when it does not work
+    bool          link_fast_{false};      // measured by the last direct read
+    bool          read_ahead_failed_{false};  // since the last direct read
+    int           read_ahead_refusals_{0};
+    bool          received_{false};       // any byte of this file
+    HRESULT       failed_{S_OK};          // set once the file has changed
+    bool          has_read_{false};
+    std::uint64_t last_end_{0};
     LONG            refs_{1};
     std::string     transfer_id_;
     std::string     file_id_;
@@ -513,6 +909,12 @@ private:
     // tion — distinct VirtualFileStream instances each have their own.
     bool            reading_{false};
     ChunkProvider*  provider_;  // borrowed, must outlive `this`
+    RetryPolicy     retry_;
+    std::shared_ptr<PasteProgress> paste_;  // shared with the other files
+    std::uint64_t   epoch_;     // CancelEpoch() this stream belongs to
+    // Requests up to this number may carry an older version of the file than
+    // the one this stream reads.
+    std::uint64_t   began_;
 };
 
 // ─── VirtualClipboardDataObject (IDataObject) ────────────────────────────
@@ -533,10 +935,13 @@ class VirtualClipboardDataObject final : public IDataObject {
 public:
     VirtualClipboardDataObject(std::vector<VirtualFileSpec> specs,
                                std::string                  transfer_id,
-                               ChunkProvider*               provider)
+                               ChunkProvider*               provider,
+                               const RetryPolicy&           retry)
         : specs_(std::move(specs)),
           transfer_id_(std::move(transfer_id)),
           provider_(provider),
+          retry_(retry),
+          epoch_(provider->CancelEpoch()),
           cf_descriptor_(GetCfFileDescriptor()),
           cf_contents_(GetCfFileContents()),
           cf_drop_effect_(GetCfPreferredDropEffect()),
@@ -706,12 +1111,18 @@ public:
                 LH_LOG_INFO(buf);
                 return DV_E_LINDEX;
             }
+            // Consumers keep this object after the clipboard moved on; the
+            // files not read yet end with the ones that are being read.
+            if (provider_->CancelEpoch() != epoch_) return STG_E_REVERTED;
             const auto& spec = specs_[static_cast<std::size_t>(idx)];
             auto* stream = new (std::nothrow) VirtualFileStream(transfer_id_,
                                                                   spec.file_id,
                                                                   spec.name,
                                                                   spec.size,
-                                                                  provider_);
+                                                                  provider_,
+                                                                  retry_,
+                                                                  paste_,
+                                                                  epoch_);
             if (stream == nullptr) return E_OUTOFMEMORY;
             sm->tymed          = TYMED_ISTREAM;
             sm->pstm           = stream;     // refcount=1, ownership xferred
@@ -909,6 +1320,9 @@ private:
     std::vector<VirtualFileSpec>  specs_;
     std::string                   transfer_id_;
     ChunkProvider*                provider_;  // borrowed, must outlive `this`
+    RetryPolicy                   retry_;
+    std::shared_ptr<PasteProgress> paste_{NewPaste()};
+    std::uint64_t                 epoch_;     // CancelEpoch() it belongs to
     UINT                          cf_descriptor_;
     UINT                          cf_contents_;
     // CFSTR_PREFERREDDROPEFFECT — DWORD = DROPEFFECT_COPY (1). Required
@@ -926,7 +1340,8 @@ private:
 HRESULT CreateVirtualClipboardDataObject(std::vector<VirtualFileSpec> specs,
                                          std::string                  transfer_id,
                                          ChunkProvider*               provider,
-                                         IDataObject**                out_object) {
+                                         IDataObject**                out_object,
+                                         const RetryPolicy&           retry) {
     if (out_object == nullptr) return E_POINTER;
     *out_object = nullptr;
     if (provider == nullptr) return E_INVALIDARG;
@@ -934,7 +1349,8 @@ HRESULT CreateVirtualClipboardDataObject(std::vector<VirtualFileSpec> specs,
 
     auto* obj = new (std::nothrow) VirtualClipboardDataObject(std::move(specs),
                                                                 std::move(transfer_id),
-                                                                provider);
+                                                                provider,
+                                                                retry);
     if (obj == nullptr) return E_OUTOFMEMORY;
     *out_object = obj;
     return S_OK;

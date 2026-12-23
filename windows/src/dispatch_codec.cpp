@@ -37,6 +37,13 @@ std::uint64_t NowUnixMillis() {
 
 // ─── Encoders ─────────────────────────────────────────────────────────────
 
+namespace {
+
+// Room for the tags, lengths and scalar fields around a payload.
+constexpr std::size_t kEnvelopeOverhead = 64;
+
+}  // namespace
+
 std::vector<std::uint8_t> EncodeReady(ClockFn clock) {
     Writer w;
     w.WriteEnumField(proto::kFieldType, static_cast<std::int32_t>(HelperMessageType::Ready));
@@ -55,6 +62,19 @@ std::vector<std::uint8_t> EncodeError(std::string_view message, ClockFn clock) {
 }
 
 std::vector<std::uint8_t> EncodeFileMetadata(std::uint32_t index, const std::wstring& full_path) {
+    std::uint64_t file_size = 0;
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (::GetFileAttributesExW(full_path.c_str(), GetFileExInfoStandard, &info)) {
+        ULARGE_INTEGER sz{};
+        sz.LowPart  = info.nFileSizeLow;
+        sz.HighPart = info.nFileSizeHigh;
+        file_size = sz.QuadPart;
+    }
+    return EncodeFileMetadata(index, full_path, file_size);
+}
+
+std::vector<std::uint8_t> EncodeFileMetadata(std::uint32_t index, const std::wstring& full_path,
+                                             std::uint64_t file_size) {
     const std::string id_str = std::to_string(index);
     const std::string utf8_full = WideToUtf8(full_path);
     // basename: keep everything after the last '\\' or '/'.
@@ -64,15 +84,6 @@ std::vector<std::uint8_t> EncodeFileMetadata(std::uint32_t index, const std::wst
         basename = full_path.substr(slash + 1);
     }
     const std::string utf8_base = WideToUtf8(basename);
-
-    std::uint64_t file_size = 0;
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (::GetFileAttributesExW(full_path.c_str(), GetFileExInfoStandard, &info)) {
-        ULARGE_INTEGER sz{};
-        sz.LowPart  = info.nFileSizeLow;
-        sz.HighPart = info.nFileSizeHigh;
-        file_size = sz.QuadPart;
-    }
 
     Writer w;
     w.WriteStringField(kFMFieldFileId, id_str);
@@ -102,12 +113,14 @@ std::vector<std::uint8_t> EncodeClipboardData(const ClipboardSnapshot& snap) {
     switch (snap.content_type) {
         case ClipboardContentType::Text: {
             const std::string utf8 = WideToUtf8(snap.text);
+            w.Reserve(utf8.size() + kEnvelopeOverhead);
             w.WriteBytesField(proto::kCDFieldPayload,
                               reinterpret_cast<const std::uint8_t*>(utf8.data()),
                               utf8.size());
             break;
         }
         case ClipboardContentType::Image:
+            w.Reserve(snap.image_png.size() + kEnvelopeOverhead);
             w.WriteBytesField(proto::kCDFieldPayload,
                               snap.image_png.data(), snap.image_png.size());
             break;
@@ -117,9 +130,12 @@ std::vector<std::uint8_t> EncodeClipboardData(const ClipboardSnapshot& snap) {
             // entries share the same wire field; only one of file_paths /
             // virtual_files is populated per snapshot.
             for (std::size_t i = 0; i < snap.file_paths.size(); ++i) {
-                w.WriteSubMessageField(proto::kCDFieldFiles,
-                                       EncodeFileMetadata(static_cast<std::uint32_t>(i),
-                                                          snap.file_paths[i]));
+                const auto index = static_cast<std::uint32_t>(i);
+                w.WriteSubMessageField(
+                    proto::kCDFieldFiles,
+                    i < snap.file_stats.size()
+                        ? EncodeFileMetadata(index, snap.file_paths[i], snap.file_stats[i].size)
+                        : EncodeFileMetadata(index, snap.file_paths[i]));
             }
             for (std::size_t i = 0; i < snap.virtual_files.size(); ++i) {
                 w.WriteSubMessageField(proto::kCDFieldFiles,
@@ -137,6 +153,7 @@ std::vector<std::uint8_t> EncodeClipboardEnvelope(HelperMessageType outer,
                                                   const std::vector<std::uint8_t>& clipboard_data,
                                                   ClockFn clock) {
     Writer w;
+    w.Reserve(clipboard_data.size() + kEnvelopeOverhead);
     w.WriteEnumField(proto::kFieldType, static_cast<std::int32_t>(outer));
     w.WriteSubMessageField(proto::kFieldClipboardData, clipboard_data);
     w.WriteUint64Field(proto::kFieldTimestamp, clock());
@@ -184,19 +201,29 @@ std::vector<std::uint8_t> EncodeFileChunkData(const std::string& transfer_id,
                                               bool                is_last,
                                               std::string_view    error_msg,
                                               ClockFn clock) {
-    Writer inner;
-    inner.WriteStringField(proto::kFCDataFieldTransferId, transfer_id);
-    inner.WriteStringField(proto::kFCDataFieldFileId, file_id);
-    inner.WriteUint64Field(proto::kFCDataFieldOffset, offset);
-    inner.WriteBytesField(proto::kFCDataFieldData, data, data_len);
-    inner.WriteBoolField(proto::kFCDataFieldIsLast, is_last);
-    if (!error_msg.empty()) {
-        inner.WriteStringField(proto::kFCDataFieldError, error_msg);
+    // Encode the sub-message fields around `data` separately so the file
+    // bytes are copied exactly once, into their final position.
+    Writer head;
+    head.WriteStringField(proto::kFCDataFieldTransferId, transfer_id);
+    head.WriteStringField(proto::kFCDataFieldFileId, file_id);
+    head.WriteUint64Field(proto::kFCDataFieldOffset, offset);
+    if (data_len > 0) {
+        head.WriteTag(proto::kFCDataFieldData, WireType::LengthDelim);
+        head.WriteVarint(data_len);
     }
+    Writer tail;
+    tail.WriteBoolField(proto::kFCDataFieldIsLast, is_last);
+    tail.WriteStringField(proto::kFCDataFieldError, error_msg);
 
+    const std::size_t inner_len = head.bytes().size() + data_len + tail.bytes().size();
     Writer out;
+    out.Reserve(inner_len + kEnvelopeOverhead);
     out.WriteEnumField(proto::kFieldType, static_cast<std::int32_t>(HelperMessageType::FileChunkData));
-    out.WriteSubMessageField(proto::kFieldFileChunkData, inner.bytes());
+    out.WriteTag(proto::kFieldFileChunkData, WireType::LengthDelim);
+    out.WriteVarint(inner_len);
+    out.WriteRaw(head.bytes().data(), head.bytes().size());
+    if (data_len > 0) out.WriteRaw(data, data_len);
+    out.WriteRaw(tail.bytes().data(), tail.bytes().size());
     out.WriteUint64Field(proto::kFieldTimestamp, clock());
     return out.take();
 }

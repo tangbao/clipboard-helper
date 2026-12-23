@@ -109,6 +109,44 @@ std::vector<std::uint8_t> BuildFileGroupDescriptorPayload(
     return buf;
 }
 
+void FillDibV5Header(BITMAPV5HEADER& hdr, int width, int height) {
+    hdr = {};
+    hdr.bV5Size        = sizeof(BITMAPV5HEADER);
+    hdr.bV5Width       = width;
+    hdr.bV5Height      = -height;  // top-down
+    hdr.bV5Planes      = 1;
+    hdr.bV5BitCount    = 32;
+    hdr.bV5Compression = BI_BITFIELDS;
+    hdr.bV5SizeImage   = static_cast<DWORD>(width) * static_cast<DWORD>(height) * 4;
+    hdr.bV5RedMask     = 0x00FF0000;
+    hdr.bV5GreenMask   = 0x0000FF00;
+    hdr.bV5BlueMask    = 0x000000FF;
+    hdr.bV5AlphaMask   = 0xFF000000;
+    hdr.bV5CSType      = 0x73524742;  // 'sRGB' little-endian FourCC
+    hdr.bV5Intent      = LCS_GM_GRAPHICS;
+}
+
+void FillDib(std::uint8_t* dst, int width, int height, const std::uint8_t* bgra_pixels) {
+    const std::size_t stride = static_cast<std::size_t>(width) * 4;
+    BITMAPINFOHEADER hdr{};
+    hdr.biSize        = sizeof(BITMAPINFOHEADER);
+    hdr.biWidth       = width;
+    hdr.biHeight      = height;  // bottom-up
+    hdr.biPlanes      = 1;
+    hdr.biBitCount    = 32;
+    hdr.biCompression = BI_RGB;
+    hdr.biSizeImage   = static_cast<DWORD>(stride * static_cast<std::size_t>(height));
+    std::memcpy(dst, &hdr, sizeof(hdr));
+
+    // Input rows are top-down; CF_DIB rows are bottom-up, so output row
+    // r (counted from the start of the pixel area) is input row
+    // height - 1 - r. Bytes inside a row are copied unchanged (B, G, R, A).
+    for (int r = 0; r < height; ++r) {
+        std::memcpy(dst + sizeof(hdr) + static_cast<std::size_t>(r) * stride,
+                    bgra_pixels + static_cast<std::size_t>(height - 1 - r) * stride, stride);
+    }
+}
+
 std::vector<std::uint8_t> BuildCfDibV5Payload(int width, int height,
                                               const std::uint8_t* bgra_pixels,
                                               std::size_t pixel_bytes_len) {
@@ -132,20 +170,7 @@ std::vector<std::uint8_t> BuildCfDibV5Payload(int width, int height,
     const std::size_t total = sizeof(BITMAPV5HEADER) + expected_len;
     std::vector<std::uint8_t> buf(total, 0);
 
-    auto* hdr = reinterpret_cast<BITMAPV5HEADER*>(buf.data());
-    hdr->bV5Size        = sizeof(BITMAPV5HEADER);
-    hdr->bV5Width       = width;
-    hdr->bV5Height      = -height;  // top-down
-    hdr->bV5Planes      = 1;
-    hdr->bV5BitCount    = 32;
-    hdr->bV5Compression = BI_BITFIELDS;
-    hdr->bV5SizeImage   = static_cast<DWORD>(expected_len);
-    hdr->bV5RedMask     = 0x00FF0000;
-    hdr->bV5GreenMask   = 0x0000FF00;
-    hdr->bV5BlueMask    = 0x000000FF;
-    hdr->bV5AlphaMask   = 0xFF000000;
-    hdr->bV5CSType      = 0x73524742;  // 'sRGB' little-endian FourCC
-    hdr->bV5Intent      = LCS_GM_GRAPHICS;
+    FillDibV5Header(*reinterpret_cast<BITMAPV5HEADER*>(buf.data()), width, height);
 
     if (expected_len > 0) {
         std::memcpy(buf.data() + sizeof(BITMAPV5HEADER), bgra_pixels, expected_len);
@@ -176,25 +201,7 @@ std::vector<std::uint8_t> BuildCfDibPayload(int width, int height,
     const std::size_t total = sizeof(BITMAPINFOHEADER) + expected_len;
     std::vector<std::uint8_t> buf(total, 0);
 
-    auto* hdr = reinterpret_cast<BITMAPINFOHEADER*>(buf.data());
-    hdr->biSize        = sizeof(BITMAPINFOHEADER);
-    hdr->biWidth       = width;
-    hdr->biHeight      = height;  // bottom-up
-    hdr->biPlanes      = 1;
-    hdr->biBitCount    = 32;
-    hdr->biCompression = BI_RGB;
-    hdr->biSizeImage   = static_cast<DWORD>(expected_len);
-
-    // Input rows are top-down; CF_DIB rows are bottom-up, so output row
-    // r (counted from the start of the pixel area) is input row
-    // height - 1 - r. Bytes inside a row are copied unchanged (B, G, R, A).
-    for (int r = 0; r < height; ++r) {
-        const std::uint8_t* src_row =
-            bgra_pixels + static_cast<std::size_t>(height - 1 - r) * stride;
-        std::uint8_t* dst_row =
-            buf.data() + sizeof(BITMAPINFOHEADER) + static_cast<std::size_t>(r) * stride;
-        std::memcpy(dst_row, src_row, stride);
-    }
+    FillDib(buf.data(), width, height, bgra_pixels);
     return buf;
 }
 

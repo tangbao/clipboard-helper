@@ -33,21 +33,28 @@
 //      promptly; it is a no-op when idle and it is NOT sticky.
 //  11  Multiple waiters — distinct tuples are independent; CancelAll wakes
 //      every one of them.
-//  12  Same-key FIFO — the OLDER waiter on a tuple is completed first, and
-//      neither of two same-key waiters is stranded.
+//  12  Same key — the parent rejects a second request for a tuple in
+//      flight, so one frame goes out and its reply completes every waiter.
+//      A request whose waiters gave up is still in flight and can be joined.
 //  13  Message pumping — window messages posted to the waiting thread are
 //      dispatched while FetchChunk waits.
 //  14  WM_QUIT — aborts the wait with E_ABORT and is re-posted so the outer
 //      loop still sees it.
 //  15  Reuse — the same provider serves the same tuple again after success,
 //      a parent error, a timeout and a cancellation.
-//  16  Back-to-back replies — two replies for the same tuple, delivered with
-//      no interlock between them, complete two waiters in FIFO order and
-//      strand neither. A reply CONSUMES its request, so PendingCount() is
-//      already 0 when the second DeliverChunk returns.
+//  16  Back-to-back replies — a reply CONSUMES its request: PendingCount() is
+//      0 when DeliverChunk returns, and a second reply for the tuple changes
+//      nothing the waiters have not read yet.
 //  17  PendingCount() drops when the reply lands, not when the waiter wakes:
 //      observed with a waiter provably parked inside FetchChunk's own message
 //      pump, so it cannot be the waiter that removed the slot.
+//  18  StartChunk — sends the same frame as FetchChunk and returns at once;
+//      nullptr with nothing pending when the request cannot be sent. Replies
+//      may land in any order, before or after Wait() is entered.
+//  19  Abandoning a started request (destroying it) removes only its own slot
+//      and closes its event; a late reply for it is dropped.
+//  20  CancelAll and the timeout reach started requests; the timeout counts
+//      from Wait(), not from StartChunk.
 //
 // NOT pinned on purpose:
 //   * The race where DeliverChunk and CancelAll both land before the waiter
@@ -86,6 +93,7 @@
 namespace codec = leviathan::clipboard_helper::dispatch_codec;
 namespace proto = leviathan::clipboard_helper::proto;
 
+using leviathan::clipboard_helper::ChunkRequest;
 using leviathan::clipboard_helper::DispatcherChunkProvider;
 using leviathan::clipboard_helper::kDefaultChunkTimeoutMs;
 
@@ -753,51 +761,97 @@ TEST(ChunkProviderMultiWaiter, CancelAllWakesEveryWaiter) {
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
 }
 
-// ─── Rule 12: same key, FIFO ──────────────────────────────────────────────
+// ─── Rule 12: one frame per tuple in flight ───────────────────────────────
 
-TEST(ChunkProviderMultiWaiter, SameKeyIsServedFifo) {
+TEST(ChunkProviderMultiWaiter, SameKeySharesOneRequest) {
     Harness     harness(kLongTimeoutMs);
-    const Bytes first_payload{0x01, 0x11};
-    const Bytes second_payload{0x02, 0x22, 0x33};
+    const Bytes payload{0x01, 0x11, 0x21};
 
-    WaiterThread older(harness.provider(), "tx", "f0", 0, 4096);
-    // Only start the second once the first is staged, so "older" is defined.
+    WaiterThread a(harness.provider(), "tx", "f0", 0, 4096);
     ASSERT_TRUE(WaitForPending(harness.provider(), 1));
-    WaiterThread newer(harness.provider(), "tx", "f0", 0, 4096);
+    WaiterThread b(harness.provider(), "tx", "f0", 0, 4096);
     ASSERT_TRUE(WaitForPending(harness.provider(), 2));
-    ASSERT_EQ(harness.frame_count(), static_cast<std::size_t>(2))
-        << "each FetchChunk sends its own request";
+    ASSERT_EQ(harness.frame_count(), static_cast<std::size_t>(1))
+        << "the parent answers a second request with a duplicate error";
 
-    harness.provider().DeliverChunk("tx", "f0", 0, first_payload, /*is_last=*/false, "");
+    harness.provider().DeliverChunk("tx", "f0", 0, payload, /*is_last=*/true, "");
 
-    ASSERT_TRUE(older.WaitForCompletion()) << "the older waiter was not the one completed";
-    EXPECT_EQ(older.outcome().hr, S_OK);
-    EXPECT_EQ(older.outcome().data, first_payload);
-    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
-    EXPECT_FALSE(newer.WaitFor(kGrace)) << "one delivery completed both waiters";
-
-    harness.provider().DeliverChunk("tx", "f0", 0, second_payload, /*is_last=*/true, "");
-
-    ASSERT_TRUE(newer.WaitForCompletion()) << "the second waiter was stranded";
-    EXPECT_EQ(newer.outcome().hr, S_OK);
-    EXPECT_EQ(newer.outcome().data, second_payload);
-    EXPECT_TRUE(newer.outcome().is_last);
+    for (WaiterThread* w : {&a, &b}) {
+        ASSERT_TRUE(w->WaitForCompletion()) << "a waiter was stranded";
+        EXPECT_EQ(w->outcome().hr, S_OK);
+        EXPECT_EQ(w->outcome().data, payload);
+        EXPECT_TRUE(w->outcome().is_last);
+    }
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+}
+
+TEST(ChunkProviderMultiWaiter, SameKeySharesAnError) {
+    Harness harness(kLongTimeoutMs);
+    WaiterThread a(harness.provider(), "tx", "f0", 0, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
+    WaiterThread b(harness.provider(), "tx", "f0", 0, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 2));
+
+    harness.provider().DeliverChunk("tx", "f0", 0, Bytes{0xEE}, /*is_last=*/true, "boom");
+
+    for (WaiterThread* w : {&a, &b}) {
+        ASSERT_TRUE(w->WaitForCompletion());
+        EXPECT_EQ(w->outcome().hr, E_FAIL);
+        EXPECT_TRUE(w->outcome().data.empty());
+    }
+}
+
+TEST(ChunkProviderAbandoned, RequestIsJoinedNotRepeated) {
+    // A stream released half-way leaves its read-ahead at the parent, and
+    // another stream of the same paste asks for the same chunk.
+    Harness     harness(kLongTimeoutMs);
+    const Bytes payload{0x0A, 0x0B};
+    auto        request = harness.provider().StartChunk("tx", "f0", 4096, 4096);
+    ASSERT_NE(request, nullptr);
+    request.reset();
+    ASSERT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+
+    WaiterThread again(harness.provider(), "tx", "f0", 4096, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(1));
+    harness.provider().DeliverChunk("tx", "f0", 4096, payload, /*is_last=*/false, "");
+
+    ASSERT_TRUE(again.WaitForCompletion());
+    EXPECT_EQ(again.outcome().hr, S_OK);
+    EXPECT_EQ(again.outcome().data, payload);
+}
+
+TEST(ChunkProviderAbandoned, IsRequestedAgainOnceAnswered) {
+    Harness harness(kLongTimeoutMs);
+    harness.provider().StartChunk("tx", "f0", 0, 4096).reset();
+    harness.provider().DeliverChunk("tx", "f0", 0, Bytes{0x01}, /*is_last=*/false, "");
+
+    WaiterThread again(harness.provider(), "tx", "f0", 0, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(2));
+}
+
+TEST(ChunkProviderAbandoned, IsRequestedAgainAfterTheTimeout) {
+    // A parent that never answered has given up by then as well.
+    Harness harness(kShortTimeoutMs);
+    harness.provider().StartChunk("tx", "f0", 0, 4096).reset();
+    std::this_thread::sleep_for(Ms(kShortTimeoutMs + 100));
+
+    WaiterThread again(harness.provider(), "tx", "f0", 0, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(2));
 }
 
 // ─── Rule 16: back-to-back replies for one tuple ──────────────────────────
 //
-// The pipe thread has no interlock with the STA: two FILE_CHUNK_DATA replies
-// for the same tuple can arrive one after the other before either waiter has
-// been scheduled. A reply must therefore CONSUME its request at delivery
-// time — otherwise the second reply finds the first waiter's slot again,
-// overwrites bytes it has not read yet, and strands the second waiter until
-// its timeout.
+// The pipe thread has no interlock with the STA: a second FILE_CHUNK_DATA for
+// a tuple can arrive before its waiter has been scheduled, and must not
+// overwrite bytes that waiter has not read yet. The parent has one frame, so
+// a second reply answers nobody.
 
-TEST(ChunkProviderMultiWaiter, BackToBackRepliesCompleteBothWaitersInOrder) {
+TEST(ChunkProviderMultiWaiter, BackToBackRepliesCompleteBothWaitersWithTheFirst) {
     Harness     harness(kLongTimeoutMs);
     const Bytes first_payload{0x11, 0x22, 0x33};
-    const Bytes second_payload{0x44, 0x55};
 
     WaiterThread older(harness.provider(), "tx", "f0", 512, 4096);
     ASSERT_TRUE(WaitForPending(harness.provider(), 1));
@@ -806,30 +860,21 @@ TEST(ChunkProviderMultiWaiter, BackToBackRepliesCompleteBothWaitersInOrder) {
 
     // No waiting for `older` in between — this is the whole point.
     harness.provider().DeliverChunk("tx", "f0", 512, first_payload, /*is_last=*/false, "");
-    harness.provider().DeliverChunk("tx", "f0", 512, second_payload, /*is_last=*/true, "");
-
-    // Deterministic: each delivery popped its request while holding the lock,
-    // so the count is already 0 here whether or not either waiter has woken.
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0))
         << "a reply did not consume its request at delivery time";
+    harness.provider().DeliverChunk("tx", "f0", 512, Bytes{0x44, 0x55}, /*is_last=*/true, "");
 
-    ASSERT_TRUE(older.WaitForCompletion()) << "the first waiter never completed";
-    EXPECT_EQ(older.outcome().hr, S_OK);
-    EXPECT_EQ(older.outcome().data, first_payload)
-        << "the second reply overwrote the first waiter's bytes";
-    EXPECT_FALSE(older.outcome().is_last);
-
-    ASSERT_TRUE(newer.WaitForCompletion()) << "the second waiter was stranded";
-    EXPECT_EQ(newer.outcome().hr, S_OK);
-    EXPECT_EQ(newer.outcome().data, second_payload);
-    EXPECT_TRUE(newer.outcome().is_last);
+    for (WaiterThread* w : {&older, &newer}) {
+        ASSERT_TRUE(w->WaitForCompletion()) << "a waiter was stranded";
+        EXPECT_EQ(w->outcome().hr, S_OK);
+        EXPECT_EQ(w->outcome().data, first_payload) << "overwritten by the second reply";
+        EXPECT_FALSE(w->outcome().is_last);
+    }
 }
 
-TEST(ChunkProviderMultiWaiter, BackToBackErrorThenSuccessCompletesBothWaiters) {
-    // Same shape, but the first reply is a parent error: the error must reach
-    // exactly the first waiter and must not contaminate the second.
-    Harness     harness(kLongTimeoutMs);
-    const Bytes payload{0x9A, 0x9B, 0x9C};
+TEST(ChunkProviderMultiWaiter, BackToBackErrorThenSuccessFailsBothWaiters) {
+    // The later success must not leak into waiters the error already answered.
+    Harness harness(kLongTimeoutMs);
 
     WaiterThread older(harness.provider(), "tx", "f0", 0, 4096);
     ASSERT_TRUE(WaitForPending(harness.provider(), 1));
@@ -837,20 +882,32 @@ TEST(ChunkProviderMultiWaiter, BackToBackErrorThenSuccessCompletesBothWaiters) {
     ASSERT_TRUE(WaitForPending(harness.provider(), 2));
 
     harness.provider().DeliverChunk("tx", "f0", 0, Bytes{0xEE}, /*is_last=*/true, "boom");
-    harness.provider().DeliverChunk("tx", "f0", 0, payload, /*is_last=*/true, "");
+    harness.provider().DeliverChunk("tx", "f0", 0, Bytes{0x9A}, /*is_last=*/true, "");
+    EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
 
+    for (WaiterThread* w : {&older, &newer}) {
+        ASSERT_TRUE(w->WaitForCompletion()) << "a waiter was stranded";
+        EXPECT_EQ(w->outcome().hr, E_FAIL);
+        EXPECT_TRUE(w->outcome().data.empty());
+        EXPECT_FALSE(w->outcome().is_last);
+    }
+}
+
+TEST(ChunkProviderMultiWaiter, SecondReplyDoesNotTouchTheFirst) {
+    Harness     harness(kLongTimeoutMs);
+    const Bytes payload{0x11, 0x22, 0x33};
+    WaiterThread w(harness.provider(), "tx", "f0", 512, 4096);
+    ASSERT_TRUE(WaitForPending(harness.provider(), 1));
+
+    harness.provider().DeliverChunk("tx", "f0", 512, payload, /*is_last=*/false, "");
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0))
         << "a reply did not consume its request at delivery time";
+    harness.provider().DeliverChunk("tx", "f0", 512, Bytes{0x44}, /*is_last=*/true, "late");
 
-    ASSERT_TRUE(older.WaitForCompletion());
-    EXPECT_EQ(older.outcome().hr, E_FAIL);
-    EXPECT_TRUE(older.outcome().data.empty());
-    EXPECT_FALSE(older.outcome().is_last);
-
-    ASSERT_TRUE(newer.WaitForCompletion()) << "the second waiter was stranded";
-    EXPECT_EQ(newer.outcome().hr, S_OK) << "the first reply's error leaked into the second";
-    EXPECT_EQ(newer.outcome().data, payload);
-    EXPECT_TRUE(newer.outcome().is_last);
+    ASSERT_TRUE(w.WaitForCompletion());
+    EXPECT_EQ(w.outcome().hr, S_OK);
+    EXPECT_EQ(w.outcome().data, payload);
+    EXPECT_FALSE(w.outcome().is_last);
 }
 
 // ─── Rule 13: the wait pumps window messages ──────────────────────────────
@@ -1018,7 +1075,8 @@ TEST(ChunkProviderReuse, SameTupleAfterSuccessErrorAndCancel) {
     EXPECT_EQ(last.outcome().hr, S_OK);
     EXPECT_EQ(last.outcome().data, payload);
     EXPECT_TRUE(last.outcome().is_last);
-    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(4));
+    // The cancelled request was still in flight, so 4) joined it.
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(3));
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
 }
 
@@ -1041,4 +1099,635 @@ TEST(ChunkProviderReuse, SameTupleAfterTimeout) {
     EXPECT_EQ(fresh.outcome().hr, S_OK) << "the tuple was poisoned by an earlier timeout";
     EXPECT_EQ(fresh.outcome().data, payload);
     EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+}
+
+// ─── Rule 18: StartChunk ──────────────────────────────────────────────────
+
+TEST(ChunkProviderStart, SendsOneFrameAndReturnsWithTheRequestPending) {
+    Harness harness(kLongTimeoutMs);
+
+    const auto request = harness.provider().StartChunk("tx", "f0", 0x123456789Aull, 262144);
+
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(1));
+    EXPECT_EQ(harness.pending_during_last_send(), static_cast<std::size_t>(1))
+        << "the frame was sent before the request was staged";
+    ASSERT_EQ(harness.frame_count(), static_cast<std::size_t>(1));
+    const Bytes                   frame = harness.frame(0);
+    codec::ParsedFileChunkRequest req;
+    ASSERT_TRUE(DecodeChunkRequest(frame, req));
+    EXPECT_EQ(req.transfer_id, "tx");
+    EXPECT_EQ(req.file_id, "f0");
+    EXPECT_EQ(req.offset, 0x123456789Aull);
+    EXPECT_EQ(req.size, 262144u);
+}
+
+TEST(ChunkProviderStart, OutOfOrderRepliesReachTheirOwnRequest) {
+    Harness harness(kLongTimeoutMs);
+    auto&   provider = harness.provider();
+
+    const auto a = provider.StartChunk("tx", "f0", 0, 4096);
+    const auto b = provider.StartChunk("tx", "f0", 4096, 4096);
+    const auto c = provider.StartChunk("tx", "f1", 0, 4096);
+    ASSERT_TRUE(a && b && c);
+    ASSERT_EQ(provider.PendingCount(), static_cast<std::size_t>(3));
+
+    provider.DeliverChunk("tx", "f1", 0, Bytes{0xC0}, /*is_last=*/true, "");
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(2));
+    provider.DeliverChunk("tx", "f0", 4096, Bytes{0xEE}, /*is_last=*/true, "disk gone");
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(1));
+    provider.DeliverChunk("tx", "f0", 0, Bytes{0xA0, 0xA1}, /*is_last=*/false, "");
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+
+    Bytes data{0x99};
+    bool  is_last = true;
+    EXPECT_EQ(a->Wait(data, is_last), S_OK);
+    EXPECT_EQ(data, (Bytes{0xA0, 0xA1}));
+    EXPECT_FALSE(is_last);
+    is_last = true;
+    EXPECT_EQ(b->Wait(data, is_last), E_FAIL);
+    EXPECT_TRUE(data.empty()) << "error reply leaked its payload";
+    EXPECT_FALSE(is_last);
+    EXPECT_EQ(c->Wait(data, is_last), S_OK);
+    EXPECT_EQ(data, Bytes{0xC0});
+    EXPECT_TRUE(is_last);
+}
+
+TEST(ChunkProviderStart, ReplyWakesABlockedWait) {
+    Harness    harness(kLongTimeoutMs);
+    const auto request = harness.provider().StartChunk("tx", "f0", 0, 4096);
+    ASSERT_NE(request, nullptr);
+
+    auto waiter = std::async(std::launch::async, [&]() {
+        FetchOutcome o;
+        o.hr = request->Wait(o.data, o.is_last);
+        return o;
+    });
+    harness.provider().DeliverChunk("tx", "f0", 0, Bytes{0x42}, /*is_last=*/true, "");
+    const FetchOutcome o = waiter.get();
+    EXPECT_EQ(o.hr, S_OK);
+    EXPECT_EQ(o.data, Bytes{0x42});
+    EXPECT_TRUE(o.is_last);
+}
+
+TEST(ChunkProviderStart, UnsendableRequestIsNullAndLeavesNothingPending) {
+    Harness harness(kLongTimeoutMs, /*send_ok=*/false);
+    EXPECT_EQ(harness.provider().StartChunk("tx", "f0", 0, 4096), nullptr);
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(1));
+    EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+
+    harness.set_send_ok(true);
+    EXPECT_EQ(harness.provider().StartChunk("", "f0", 0, 4096), nullptr);
+    EXPECT_EQ(harness.provider().StartChunk("tx", "", 0, 4096), nullptr);
+    EXPECT_EQ(harness.frame_count(), static_cast<std::size_t>(1));
+    EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+
+    DispatcherChunkProvider no_transport(DispatcherChunkProvider::SendFrameFn{}, kLongTimeoutMs);
+    EXPECT_EQ(no_transport.StartChunk("tx", "f0", 0, 4096), nullptr);
+    EXPECT_EQ(no_transport.PendingCount(), static_cast<std::size_t>(0));
+}
+
+// ─── Rule 19: abandoned requests ──────────────────────────────────────────
+
+TEST(ChunkProviderAbandon, BeforeTheReplyDropsTheLateReply) {
+    Harness harness(kLongTimeoutMs);
+    auto&   provider = harness.provider();
+
+    auto request = provider.StartChunk("tx", "f0", 0, 4096);
+    ASSERT_NE(request, nullptr);
+    request.reset();
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+    provider.DeliverChunk("tx", "f0", 0, Bytes{0x01}, false, "");
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+
+    // The late reply was not kept for the next request on the same tuple.
+    const auto next = provider.StartChunk("tx", "f0", 0, 4096);
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(1));
+    provider.DeliverChunk("tx", "f0", 0, Bytes{0x02}, false, "");
+    Bytes data;
+    bool  is_last = false;
+    EXPECT_EQ(next->Wait(data, is_last), S_OK);
+    EXPECT_EQ(data, Bytes{0x02});
+}
+
+TEST(ChunkProviderAbandon, AfterTheReplyIsHarmless) {
+    Harness harness(kLongTimeoutMs);
+    auto&   provider = harness.provider();
+
+    auto request = provider.StartChunk("tx", "f0", 0, 4096);
+    auto other   = provider.StartChunk("tx", "f0", 4096, 4096);
+    ASSERT_TRUE(request && other);
+    provider.DeliverChunk("tx", "f0", 0, Bytes{0x01}, false, "");
+    request.reset();
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(1));
+    provider.DeliverChunk("tx", "f0", 4096, Bytes{0x02}, false, "");
+    Bytes data;
+    bool  is_last = false;
+    EXPECT_EQ(other->Wait(data, is_last), S_OK);
+    EXPECT_EQ(data, Bytes{0x02});
+}
+
+TEST(ChunkProviderAbandon, LeavesASiblingOnTheSameTupleAlone) {
+    // Whichever of the two gives up, the other one gets the next reply.
+    for (const bool abandon_older : {true, false}) {
+        SCOPED_TRACE(abandon_older ? "older" : "newer");
+        Harness harness(kLongTimeoutMs);
+        auto&   provider = harness.provider();
+        auto    older    = provider.StartChunk("tx", "f0", 0, 4096);
+        auto    newer    = provider.StartChunk("tx", "f0", 0, 4096);
+        ASSERT_TRUE(older && newer);
+        auto& kept = abandon_older ? newer : older;
+        (abandon_older ? older : newer).reset();
+        ASSERT_EQ(provider.PendingCount(), static_cast<std::size_t>(1));
+        provider.DeliverChunk("tx", "f0", 0, Bytes{0x07}, false, "");
+        Bytes data;
+        bool  is_last = false;
+        EXPECT_EQ(kept->Wait(data, is_last), S_OK);
+        EXPECT_EQ(data, Bytes{0x07});
+    }
+}
+
+TEST(ChunkProviderAbandon, EveryPathClosesItsEvent) {
+    // A paste makes thousands of requests; one leaked handle each adds up.
+    Harness harness(kLongTimeoutMs);
+    auto&   provider = harness.provider();
+    DWORD   before   = 0;
+    DWORD   after    = 0;
+    ASSERT_NE(::GetProcessHandleCount(::GetCurrentProcess(), &before), FALSE);
+    constexpr DWORD kRounds = 500;
+    for (DWORD i = 0; i < kRounds; ++i) {
+        auto unanswered = provider.StartChunk("tx", "f0", 0, 1);
+        auto answered   = provider.StartChunk("tx", "f0", 1, 1);
+        auto waited     = provider.StartChunk("tx", "f0", 2, 1);
+        ASSERT_TRUE(unanswered && answered && waited);
+        provider.DeliverChunk("tx", "f0", 1, Bytes{0x01}, false, "");
+        provider.DeliverChunk("tx", "f0", 2, Bytes{0x02}, false, "");
+        Bytes data;
+        bool  is_last = false;
+        ASSERT_EQ(waited->Wait(data, is_last), S_OK);
+        unanswered.reset();
+        answered.reset();
+        harness.set_send_ok(false);
+        ASSERT_EQ(provider.StartChunk("tx", "f0", 3, 1), nullptr);
+        harness.set_send_ok(true);
+    }
+    ASSERT_NE(::GetProcessHandleCount(::GetCurrentProcess(), &after), FALSE);
+    EXPECT_LT(after, before + kRounds / 2) << "handles before=" << before;
+}
+
+// ─── Rule 20: cancellation and timeout of started requests ────────────────
+
+TEST(ChunkProviderStart, CancelAllReachesRequestsNobodyIsWaitingForYet) {
+    Harness harness(kLongTimeoutMs);
+    auto&   provider = harness.provider();
+    std::vector<std::unique_ptr<ChunkRequest>> requests;
+    for (std::uint64_t i = 0; i < 4; ++i) {
+        requests.push_back(provider.StartChunk("tx", "f0", i * 4096, 4096));
+        ASSERT_NE(requests.back(), nullptr);
+    }
+
+    provider.CancelAll();
+
+    const auto start = std::chrono::steady_clock::now();
+    for (auto& request : requests) {
+        Bytes data{0x99};
+        bool  is_last = true;
+        EXPECT_EQ(request->Wait(data, is_last), STG_E_REVERTED);
+        EXPECT_TRUE(data.empty());
+        EXPECT_FALSE(is_last);
+    }
+    EXPECT_LT(std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - start).count(),
+              kPromptMs);
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+}
+
+TEST(ChunkProviderStart, CancelAllWakesABlockedWait) {
+    // The window message proves the waiter is inside Wait() before we cancel.
+    Harness          harness(kLongTimeoutMs);
+    MessageOnlyProbe probe;
+    g_pump_hits.store(0, std::memory_order_release);
+    const auto request = harness.provider().StartChunk("tx", "f0", 0, 4096);
+    ASSERT_NE(request, nullptr);
+    auto waiter = std::async(std::launch::async, [&]() {
+        probe.CreateHook()();
+        ::PostMessageW(probe.hwnd.load(), kPumpProbeMsg, 0, 0);
+        FetchOutcome o;
+        const auto   start = std::chrono::steady_clock::now();
+        o.hr               = request->Wait(o.data, o.is_last);
+        o.elapsed_ms =
+            std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - start).count();
+        probe.DestroyHook()();
+        return o;
+    });
+    EXPECT_TRUE(PollUntil([]() { return g_pump_hits.load(std::memory_order_acquire) > 0; },
+                          kPollBudget));
+    harness.provider().CancelAll();
+    const FetchOutcome o = waiter.get();
+    EXPECT_EQ(o.hr, STG_E_REVERTED);
+    EXPECT_LT(o.elapsed_ms, kPromptMs) << "cancel waited for the timeout";
+    EXPECT_EQ(harness.provider().PendingCount(), static_cast<std::size_t>(0));
+}
+
+TEST(ChunkProviderStart, TimeoutCountsFromWait) {
+    constexpr DWORD kTimeout = 150;
+    Harness         harness(kTimeout);
+    auto&           provider   = harness.provider();
+    const auto      unanswered = provider.StartChunk("tx", "f0", 0, 4096);
+    const auto      answered   = provider.StartChunk("tx", "f0", 4096, 4096);
+    ASSERT_TRUE(unanswered && answered);
+    provider.DeliverChunk("tx", "f0", 4096, Bytes{0x33}, false, "");
+
+    // Read-ahead blocks sit unread for as long as the consumer likes. The
+    // elapsed time is the subject here, not a way to wait for a thread.
+    std::this_thread::sleep_for(Ms(kTimeout + 50));
+
+    Bytes data;
+    bool  is_last = false;
+    EXPECT_EQ(answered->Wait(data, is_last), S_OK) << "a reply expired before it was read";
+    EXPECT_EQ(data, Bytes{0x33});
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(unanswered->Wait(data, is_last), E_FAIL);
+    const auto elapsed =
+        std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_GE(elapsed, static_cast<long long>(kTimeout) / 2);
+    EXPECT_LT(elapsed, static_cast<long long>(kTimeout) + 4000);
+    EXPECT_TRUE(data.empty());
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+    provider.DeliverChunk("tx", "f0", 0, Bytes{0x01}, true, "");
+    EXPECT_EQ(provider.PendingCount(), static_cast<std::size_t>(0));
+}
+
+// ─── A changed source file ────────────────────────────────────────────────
+//
+// The parent reports it as an error text that carries SOURCE_CHANGED, possibly
+// behind a prefix from a relay. It must not be confused with other errors:
+// those are asked for again.
+
+namespace {
+
+HRESULT ResultOf(const std::string& error) {
+    Harness h(kLongTimeoutMs);
+    auto request = h.provider().StartChunk("tx", "f", 0, 16);
+    if (!request) return E_UNEXPECTED;
+    h.provider().DeliverChunk("tx", "f", 0, {}, true, error);
+    Bytes out;
+    bool  last = false;
+    return request->Wait(out, last);
+}
+
+}  // namespace
+
+TEST(ChunkProviderSourceChanged, IsRecognisedWithAndWithoutSurroundingText) {
+    using leviathan::clipboard_helper::kSourceChangedHr;
+    for (const char* text : {"SOURCE_CHANGED", "SOURCE_CHANGED: size differs",
+                             "chunk read failed: SOURCE_CHANGED: modified",
+                             "peer error [SOURCE_CHANGED]",
+                             "open RESOURCE_CHANGED.log: SOURCE_CHANGED: modified"}) {
+        EXPECT_EQ(ResultOf(text), kSourceChangedHr) << text;
+    }
+}
+
+TEST(ChunkProviderSourceChanged, OtherErrorsAreOrdinaryFailures) {
+    for (const char* text : {"open failed", "source_changed", "SOURCE CHANGED", "SOURCE_CHANGE",
+                             "Source changed", "the source file changed"}) {
+        EXPECT_EQ(ResultOf(text), E_FAIL) << text;
+    }
+}
+
+TEST(ChunkProviderSourceChanged, ALongerWordThatContainsItIsNotIt) {
+    // For example a file name in the text of a relay.
+    for (const char* text : {"open RESOURCE_CHANGED.log: access denied", "SOURCE_CHANGED_LATER",
+                             "SOURCE_CHANGEDX"}) {
+        EXPECT_EQ(ResultOf(text), E_FAIL) << text;
+    }
+}
+
+// ─── Pause ────────────────────────────────────────────────────────────────
+
+TEST(ChunkProviderPause, LastsAsLongAsAskedAndPumpsMeanwhile) {
+    DispatcherChunkProvider provider([](const Bytes&) { return true; });
+    MessageOnlyProbe        probe;
+    probe.CreateHook()();
+    ASSERT_NE(probe.hwnd.load(), nullptr);
+    const int before = g_pump_hits.load();
+    // Queued already: handling it must not end the pause early.
+    const BOOL      posted = ::PostMessageW(probe.hwnd.load(), kPumpProbeMsg, 0, 0);
+    const ULONGLONG start  = ::GetTickCount64();
+    EXPECT_EQ(provider.Pause(60, provider.CancelEpoch()), S_OK);
+    EXPECT_GE(::GetTickCount64() - start, 60u);
+    EXPECT_TRUE(posted);
+    EXPECT_EQ(g_pump_hits.load(), before + 1);
+    probe.DestroyHook()();
+}
+
+TEST(ChunkProviderPause, CancelAllEndsEveryPauseAtOnce) {
+    DispatcherChunkProvider provider([](const Bytes&) { return true; });
+    const std::uint64_t     epoch = provider.CancelEpoch();
+    std::vector<std::future<HRESULT>> pauses;
+    for (int i = 0; i < 3; ++i) {
+        pauses.push_back(std::async(std::launch::async,
+                                    [&] { return provider.Pause(60'000, epoch); }));
+    }
+    std::this_thread::sleep_for(Ms(30));   // lets them begin; the result is the same if not
+    provider.CancelAll();
+    for (auto& p : pauses) {
+        ASSERT_EQ(p.wait_for(kPollBudget), std::future_status::ready);
+        EXPECT_EQ(p.get(), STG_E_REVERTED);
+    }
+    // For a stream from before the cancellation it is over already; one from
+    // after it is unaffected.
+    EXPECT_EQ(provider.Pause(60'000, epoch), STG_E_REVERTED);
+    EXPECT_NE(provider.CancelEpoch(), epoch);
+    EXPECT_EQ(provider.Pause(1, provider.CancelEpoch()), S_OK);
+}
+
+TEST(ChunkProviderPause, QuitEndsItAndIsPutBack) {
+    DispatcherChunkProvider provider([](const Bytes&) { return true; });
+    HRESULT hr   = E_UNEXPECTED;
+    bool    kept = false;
+    int     code = 0;
+    std::thread t([&] {
+        ::PostQuitMessage(7);
+        hr = provider.Pause(60'000, provider.CancelEpoch());
+        MSG msg{};
+        kept = ::PeekMessageW(&msg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != 0;
+        code = static_cast<int>(msg.wParam);
+    });
+    t.join();
+    EXPECT_EQ(hr, E_ABORT);
+    EXPECT_TRUE(kept);
+    EXPECT_EQ(code, 7);
+}
+
+// ─── Whose reply a request may take ───────────────────────────────────────
+//
+// A request joins the one in flight for its tuple only if both belong to the
+// same paste and the frame was sent after the reader began. Any other waits
+// until that one is out of the way and then sends its own: the old reply may
+// carry an older version of the file.
+
+namespace {
+
+using leviathan::clipboard_helper::ChunkTicket;
+
+// A FetchFor on its own thread, with a window to see that it pumps.
+class TicketWaiter {
+public:
+    TicketWaiter(DispatcherChunkProvider& provider, ChunkTicket ticket, std::uint64_t offset = kOffset)
+        : provider_(provider), ticket_(ticket) {
+        thread_ = std::thread([this, offset] {
+            probe_.CreateHook()();
+            const auto start = std::chrono::steady_clock::now();
+            hr = provider_.FetchFor(ticket_, "tx", "f0", offset, 16, data, last_);
+            elapsed_ms = std::chrono::duration_cast<Ms>(std::chrono::steady_clock::now() - start).count();
+            MSG msg{};
+            quit_kept = ::PeekMessageW(&msg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != 0;
+            probe_.DestroyHook()();
+            done_.store(true);
+        });
+    }
+    ~TicketWaiter() {
+        while (!done_.load()) {
+            provider_.CancelAll();
+            std::this_thread::sleep_for(Ms(1));
+        }
+        thread_.join();
+    }
+    // Once a message was handled the thread is inside a wait.
+    bool WaitUntilPumping() {
+        const int before = g_pump_hits.load();
+        if (!PollUntil([this] { return probe_.hwnd.load() != nullptr; }, kPollBudget)) return false;
+        return ::PostMessageW(probe_.hwnd.load(), kPumpProbeMsg, 0, 0) &&
+               PollUntil([before] { return g_pump_hits.load() > before; }, kPollBudget);
+    }
+    void Quit() { ::PostThreadMessageW(::GetThreadId(thread_.native_handle()), WM_QUIT, 0, 0); }
+    bool Done() const { return done_.load(); }
+    bool WaitDone() { return PollUntil([this] { return Done(); }, kPollBudget); }
+    std::uint64_t waited_ms() const { return ticket_.waited_ms; }
+
+    static constexpr std::uint64_t kOffset = 100;
+    // Valid once done.
+    HRESULT   hr{E_UNEXPECTED};
+    Bytes     data;
+    long long elapsed_ms{0};
+    bool      quit_kept{false};
+
+private:
+    DispatcherChunkProvider& provider_;
+    ChunkTicket              ticket_;
+    MessageOnlyProbe         probe_;
+    std::atomic<bool>        done_{false};
+    bool                     last_{false};
+    std::thread              thread_;
+};
+
+constexpr std::uint64_t kAt = TicketWaiter::kOffset;
+const Bytes             kOld{1, 1, 1}, kNew{2, 2, 2};
+
+void Deliver(DispatcherChunkProvider& p, const Bytes& data) { p.DeliverChunk("tx", "f0", kAt, data, false, ""); }
+
+HRESULT WaitFor(ChunkRequest& request, Bytes& out) {
+    bool last = false;
+    return request.Wait(out, last);
+}
+
+}  // namespace
+
+TEST(ChunkProviderSharing, JoinsWhatTheSamePasteAskedForSinceTheReaderBegan) {
+    Harness h(kLongTimeoutMs);
+    EXPECT_EQ(h.provider().Sequence(), 0u);
+    auto first = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(h.provider().Sequence(), 1u);
+    TicketWaiter second(h.provider(), {7, 0});
+    ASSERT_TRUE(WaitForPending(h.provider(), 2));
+    EXPECT_EQ(h.frame_count(), 1u);
+    Deliver(h.provider(), kNew);
+    ASSERT_TRUE(second.WaitDone());
+    EXPECT_EQ(second.hr, S_OK);
+    EXPECT_EQ(second.data, kNew);
+    EXPECT_EQ(second.waited_ms(), 0u) << "waiting for its own reply is not waiting for its turn";
+    Bytes out;
+    EXPECT_EQ(WaitFor(*first, out), S_OK);
+    EXPECT_EQ(out, kNew);
+}
+
+TEST(ChunkProviderSharing, WaitsForItsTurnBehindAnythingElse) {
+    struct Case { const char* what; ChunkTicket ticket; bool abandoned; };
+    for (const Case& c : {Case{"another paste", {8, 0}, false}, Case{"the reader began later", {7, 1}, false},
+                          Case{"no paste given", {}, false}, Case{"another paste, nobody waiting", {8, 0}, true},
+                          Case{"the reader began later, nobody waiting", {7, 1}, true}}) {
+        SCOPED_TRACE(c.what);
+        Harness h(kLongTimeoutMs);
+        auto old = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+        ASSERT_NE(old, nullptr);
+        if (c.abandoned) old.reset();
+        TicketWaiter next(h.provider(), c.ticket);
+        ASSERT_TRUE(next.WaitUntilPumping());
+        std::this_thread::sleep_for(Ms(20));   // to see it in waited_ms
+        EXPECT_EQ(h.frame_count(), 1u) << "two frames in flight for one tuple";
+        EXPECT_EQ(h.provider().PendingCount(), c.abandoned ? 0u : 1u);
+        Deliver(h.provider(), kOld);
+        ASSERT_TRUE(PollUntil([&] { return h.frame_count() == 2; }, kPollBudget));
+        EXPECT_FALSE(next.Done()) << "took the old reply";
+        Deliver(h.provider(), kNew);
+        ASSERT_TRUE(next.WaitDone());
+        EXPECT_EQ(next.hr, S_OK);
+        EXPECT_EQ(next.data, kNew);
+        EXPECT_LT(next.elapsed_ms, static_cast<long long>(kLongTimeoutMs) / 2) << "not woken by the old reply";
+        EXPECT_GE(next.waited_ms(), 15u);
+        EXPECT_LE(next.waited_ms(), static_cast<std::uint64_t>(next.elapsed_ms) + 20);
+        Bytes out;
+        if (old) {
+            EXPECT_EQ(WaitFor(*old, out), S_OK);
+            EXPECT_EQ(out, kOld);
+        }
+    }
+}
+
+TEST(ChunkProviderSharing, AStartedRequestTakesItsTurnWhenItIsWaitedFor) {
+    Harness h(kLongTimeoutMs);
+    auto old  = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+    auto next = h.provider().StartFor({8, 0}, "tx", "f0", kAt, 16);
+    ASSERT_TRUE(old && next);
+    EXPECT_EQ(h.frame_count(), 1u);
+    std::thread parent([&] {
+        std::this_thread::sleep_for(Ms(30));
+        Deliver(h.provider(), kOld);
+        PollUntil([&] { return h.frame_count() == 2; }, kPollBudget);
+        Deliver(h.provider(), kNew);
+    });
+    Bytes out;
+    EXPECT_EQ(WaitFor(*next, out), S_OK);
+    EXPECT_EQ(out, kNew);
+    EXPECT_GE(next->WaitedMs(), 10u);
+    parent.join();
+    EXPECT_EQ(WaitFor(*old, out), S_OK);
+    EXPECT_EQ(out, kOld);
+    EXPECT_EQ(old->WaitedMs(), 0u);
+}
+
+TEST(ChunkProviderSharing, SeveralInLineSendOneFrameEachPaste) {
+    Harness h(kLongTimeoutMs);
+    auto old = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+    TicketWaiter a(h.provider(), {8, 0}), b(h.provider(), {8, 0}), c(h.provider(), {9, 0});
+    for (TicketWaiter* w : {&a, &b, &c}) ASSERT_TRUE(w->WaitUntilPumping());
+    std::size_t answered = 0;
+    while (answered < 3 && !(a.Done() && b.Done() && c.Done())) {
+        ASSERT_TRUE(PollUntil([&] { return h.frame_count() == answered + 1; }, kPollBudget));
+        std::this_thread::sleep_for(Ms(20));   // room for a second one, which would be wrong
+        ASSERT_EQ(h.frame_count(), answered + 1);
+        ++answered;
+        Deliver(h.provider(), Bytes{static_cast<std::uint8_t>(answered)});
+    }
+    for (TicketWaiter* w : {&a, &b, &c}) {
+        ASSERT_TRUE(w->WaitDone());
+        EXPECT_EQ(w->hr, S_OK);
+        EXPECT_NE(w->data, Bytes{1}) << "the reply for the first paste";
+    }
+    EXPECT_NE(a.data, c.data);
+}
+
+TEST(ChunkProviderSharing, TheTurnComesWithTheTimeoutIfTheOldReplyDoesNot) {
+    Harness h(kShortTimeoutMs);
+    const ULONGLONG start = ::GetTickCount64();
+    h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16).reset();
+    TicketWaiter next(h.provider(), {8, 0});
+    ASSERT_TRUE(PollUntil([&] { return h.frame_count() == 2; }, kPollBudget));
+    EXPECT_GE(::GetTickCount64() - start + 20, kShortTimeoutMs);
+    Deliver(h.provider(), kNew);
+    ASSERT_TRUE(next.WaitDone());
+    EXPECT_EQ(next.data, kNew);
+}
+
+TEST(ChunkProviderSharing, AnExpiredRequestSentAgainEndsForThoseWhoWaitedForIt) {
+    // The old reader was away for longer than the timeout. The reply to the
+    // new frame may be for another version of the file.
+    constexpr DWORD kTimeoutMs = 100;
+    for (const std::uint64_t paste : {std::uint64_t{8}, std::uint64_t{7}}) {
+        for (const bool answered_first : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "paste " << paste << ", answered first " << answered_first);
+            Harness h(kTimeoutMs);
+            auto old = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+            ASSERT_NE(old, nullptr);
+            std::this_thread::sleep_for(Ms(kTimeoutMs + 30));
+            auto next = h.provider().StartFor({paste, 0}, "tx", "f0", kAt, 16);
+            ASSERT_NE(next, nullptr);
+            ASSERT_EQ(h.frame_count(), 2u);
+            EXPECT_EQ(h.provider().PendingCount(), 1u);
+            Bytes out;
+            if (answered_first) Deliver(h.provider(), kNew);
+            EXPECT_EQ(WaitFor(*old, out), E_FAIL);
+            EXPECT_TRUE(out.empty());
+            EXPECT_EQ(h.provider().LastError(), "no reply in time");
+            if (!answered_first) Deliver(h.provider(), kNew);
+            EXPECT_EQ(WaitFor(*next, out), S_OK);
+            EXPECT_EQ(out, kNew);
+        }
+    }
+}
+
+TEST(ChunkProviderSharing, CancelAndQuitEndTheWaitForATurn) {
+    for (const bool quit : {false, true}) {
+        SCOPED_TRACE(quit);
+        Harness h(kLongTimeoutMs);
+        auto old = h.provider().StartFor({7, 0}, "tx", "f0", kAt, 16);
+        TicketWaiter next(h.provider(), {8, 0});
+        ASSERT_TRUE(next.WaitUntilPumping());
+        if (quit) next.Quit(); else h.provider().CancelAll();
+        ASSERT_TRUE(next.WaitDone());
+        EXPECT_EQ(next.hr, quit ? E_ABORT : STG_E_REVERTED);
+        EXPECT_LT(next.elapsed_ms, kPromptMs);
+        EXPECT_EQ(next.quit_kept, quit);
+        EXPECT_EQ(h.frame_count(), 1u);
+    }
+}
+
+// ─── The connection is gone ───────────────────────────────────────────────
+
+TEST(ChunkProviderFailAll, EndsEveryRequestAtOnceWithoutMakingStreamsStale) {
+    Harness h(kLongTimeoutMs);
+    const std::uint64_t epoch = h.provider().CancelEpoch();
+    TicketWaiter waiting(h.provider(), {7, 0});
+    ASSERT_TRUE(WaitForPending(h.provider(), 1));
+    TicketWaiter in_line(h.provider(), {8, 0});
+    ASSERT_TRUE(in_line.WaitUntilPumping());
+    auto started = h.provider().StartFor({7, 0}, "tx", "f0", kAt + 1, 16);
+    h.provider().StartFor({7, 0}, "tx", "f0", kAt + 2, 16).reset();
+    h.set_send_ok(false);
+
+    h.provider().FailAll("line is dead");
+    ASSERT_TRUE(waiting.WaitDone() && in_line.WaitDone());
+    for (const TicketWaiter* w : {&waiting, &in_line}) {
+        EXPECT_EQ(w->hr, E_FAIL);
+        EXPECT_TRUE(w->data.empty());
+        EXPECT_LT(w->elapsed_ms, kPromptMs);
+    }
+    Bytes out;
+    EXPECT_EQ(WaitFor(*started, out), E_FAIL);
+    EXPECT_EQ(h.provider().LastError(), "line is dead");
+    EXPECT_EQ(h.provider().PendingCount(), 0u);
+    EXPECT_EQ(h.provider().CancelEpoch(), epoch);
+
+    // The next connection knows none of these tuples, so none is taken.
+    h.set_send_ok(true);
+    const std::size_t before = h.frame_count();
+    for (const std::uint64_t offset : {kAt, kAt + 1, kAt + 2}) {
+        auto again = h.provider().StartFor({9, 0}, "tx", "f0", offset, 16);
+        ASSERT_NE(again, nullptr);
+        h.provider().DeliverChunk("tx", "f0", offset, kNew, false, "");
+        EXPECT_EQ(WaitFor(*again, out), S_OK);
+        EXPECT_EQ(out, kNew);
+    }
+    EXPECT_EQ(h.frame_count(), before + 3);
+}
+
+TEST(ChunkProviderFailAll, DoesNotEndAPause) {
+    // Streams wait for the next connection in there.
+    DispatcherChunkProvider provider([](const Bytes&) { return true; });
+    std::thread other([&] { provider.FailAll("gone"); });
+    EXPECT_EQ(provider.Pause(50, provider.CancelEpoch()), S_OK);
+    other.join();
 }

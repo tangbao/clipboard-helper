@@ -682,3 +682,83 @@ TEST(DispatchCodec, NowUnixMillisIsBoundedByCallTime) {
     const std::uint64_t v = codec::NowUnixMillis();
     EXPECT_GT(v, lower);
 }
+
+// ─── EncodeFileChunkData against the original encoding ────────────────────
+
+namespace {
+
+// The encoder as it was before it wrote into a single buffer: the sub-message
+// built first, then copied into the envelope. Peers must see the same bytes.
+std::vector<std::uint8_t> NestedFileChunkData(const std::string& transfer_id,
+                                              const std::string& file_id, std::uint64_t offset,
+                                              const std::uint8_t* data, std::size_t data_len,
+                                              bool is_last, std::string_view error) {
+    pw::Writer inner;
+    inner.WriteStringField(proto::kFCDataFieldTransferId, transfer_id);
+    inner.WriteStringField(proto::kFCDataFieldFileId, file_id);
+    inner.WriteUint64Field(proto::kFCDataFieldOffset, offset);
+    inner.WriteBytesField(proto::kFCDataFieldData, data, data_len);
+    inner.WriteBoolField(proto::kFCDataFieldIsLast, is_last);
+    if (!error.empty()) inner.WriteStringField(proto::kFCDataFieldError, error);
+    pw::Writer out;
+    out.WriteEnumField(proto::kFieldType,
+                       static_cast<std::int32_t>(proto::HelperMessageType::FileChunkData));
+    out.WriteSubMessageField(proto::kFieldFileChunkData, inner.bytes());
+    out.WriteUint64Field(proto::kFieldTimestamp, StubClock());
+    return out.take();
+}
+
+bool SameAsNested(const std::string& tx, const std::string& file, std::uint64_t offset,
+                  const std::vector<std::uint8_t>& data, std::size_t len, bool is_last,
+                  std::string_view error) {
+    const std::uint8_t* p = len == 0 ? nullptr : data.data();
+    return codec::EncodeFileChunkData(tx, file, offset, p, len, is_last, error, &StubClock) ==
+           NestedFileChunkData(tx, file, offset, p, len, is_last, error);
+}
+
+std::vector<std::uint8_t> PatternBytes(std::size_t n) {
+    std::vector<std::uint8_t> v(n);
+    for (std::size_t i = 0; i < n; ++i) v[i] = static_cast<std::uint8_t>(i * 31 + (i >> 8));
+    return v;
+}
+
+}  // namespace
+
+TEST(DispatchCodec, FileChunkDataMatchesNestedEncodingForEveryFieldMix) {
+    const auto          data      = PatternBytes(300);
+    const std::string   ids[]     = {"", "f", std::string(127, 'i'), std::string(128, 'i')};
+    const std::uint64_t offsets[] = {0, 1, 127, 128, 0xFFFFFFFFull, 0x100000000ull,
+                                     0x123456789ABull, UINT64_MAX};
+    const std::string   errors[]  = {"", "e", std::string(127, 'e'), std::string(20000, 'e')};
+    for (const auto& id : ids) {
+        for (const auto offset : offsets) {
+            for (const auto& error : errors) {
+                for (const std::size_t len : {std::size_t{0}, std::size_t{1}, data.size()}) {
+                    for (const bool is_last : {false, true}) {
+                        ASSERT_TRUE(SameAsNested(id, "file", offset, data, len, is_last, error));
+                        ASSERT_TRUE(SameAsNested("tx", id, offset, data, len, is_last, error));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(DispatchCodec, FileChunkDataMatchesNestedEncodingAroundLengthPrefixGrowth) {
+    // Every payload length near the point where a varint grows. The range
+    // starts early enough that the sub-message length crosses it as well.
+    const auto data = PatternBytes((1u << 21) + 8);
+    for (const std::size_t edge : {std::size_t{1} << 7, std::size_t{1} << 14,
+                                   std::size_t{1} << 21}) {
+        // Coarser at 2 MiB, where each step encodes megabytes.
+        const std::size_t step = edge > 100000 ? 8 : 1;
+        for (std::size_t len = edge - 48; len <= edge + 8; len += step) {
+            ASSERT_TRUE(SameAsNested("transfer", "7", 5ull << 32, data, len, true, {}));
+        }
+    }
+}
+
+TEST(DispatchCodec, FileChunkDataMatchesNestedEncodingForTheLargestChunk) {
+    const auto data = PatternBytes(4u * 1024 * 1024);
+    EXPECT_TRUE(SameAsNested("transfer", "7", 0, data, data.size(), false, {}));
+}
