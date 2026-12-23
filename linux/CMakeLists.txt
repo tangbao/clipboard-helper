@@ -183,3 +183,10 @@ if(CH_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+# ─── Benchmark ─────────────────────────────────────────────────────────────
+option(CH_BUILD_BENCH "Build helper_bench (its --smoke mode runs under ctest)" ON)
+if(CH_BUILD_BENCH)
+    enable_testing()
+    add_subdirectory(bench)
+endif()

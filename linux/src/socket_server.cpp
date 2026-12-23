@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -154,9 +155,14 @@ void SocketServer::Stop() {
 }
 
 bool SocketServer::SendFrame(const std::vector<std::uint8_t>& payload) {
-    std::lock_guard<std::mutex> g(client_mutex_);
-    if (client_fd_ < 0) return false;
-    return WriteFrame(client_fd_, payload.data(), payload.size());
+    std::lock_guard<std::mutex> w(write_mutex_);
+    int                         fd = -1;
+    {
+        std::lock_guard<std::mutex> g(client_mutex_);
+        fd = client_fd_;
+    }
+    if (fd < 0) return false;
+    return WriteFrame(fd, payload.data(), payload.size());
 }
 
 void SocketServer::WorkerLoop() {
@@ -198,12 +204,7 @@ void SocketServer::WorkerLoop() {
 
         if (on_connect_) {
             auto greet = on_connect_();
-            if (!greet.empty()) {
-                std::lock_guard<std::mutex> g(client_mutex_);
-                if (client_fd_ >= 0) {
-                    WriteFrame(client_fd_, greet.data(), greet.size());
-                }
-            }
+            if (!greet.empty()) SendFrame(greet);
         }
 
         std::vector<std::uint8_t> frame;
@@ -213,17 +214,17 @@ void SocketServer::WorkerLoop() {
             }
             if (handler_) {
                 auto reply = handler_(frame);
-                if (!reply.empty()) {
-                    std::lock_guard<std::mutex> g(client_mutex_);
-                    if (client_fd_ >= 0 &&
-                        !WriteFrame(client_fd_, reply.data(), reply.size())) {
-                        break;
-                    }
-                }
+                if (!reply.empty() && !SendFrame(reply)) break;
+            }
+            if (frame.capacity() > kKeepBufferSize) {
+                std::vector<std::uint8_t>().swap(frame);
             }
         }
 
+        // Wake a sender on another thread that is blocked on this client.
+        ::shutdown(cfd, SHUT_RDWR);
         {
+            std::lock_guard<std::mutex> w(write_mutex_);
             std::lock_guard<std::mutex> g(client_mutex_);
             client_fd_ = -1;
         }
@@ -260,21 +261,6 @@ bool SocketServer::ReadExact(int fd, void* buf, std::size_t len) {
             return false;  // EOF
         }
         if (errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-bool SocketServer::WriteExact(int fd, const void* buf, std::size_t len) {
-    const auto* p    = static_cast<const std::uint8_t*>(buf);
-    std::size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-        if (n > 0) {
-            sent += static_cast<std::size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
         return false;
     }
     return true;
@@ -317,9 +303,35 @@ bool SocketServer::WriteFrame(int fd, const std::uint8_t* data, std::size_t len)
     }
     std::uint8_t header[4];
     WriteLengthLE(header, static_cast<std::uint32_t>(len));
-    if (!WriteExact(fd, header, sizeof(header))) return false;
-    if (len == 0) return true;
-    return WriteExact(fd, data, len);
+
+    // One sendmsg for both parts: a separate send for the header costs a
+    // syscall and wakes the parent for four bytes.
+    iovec iov[2] = {{header, sizeof(header)},
+                    {const_cast<std::uint8_t*>(data), len}};
+    msghdr msg{};
+    msg.msg_iov    = iov;
+    msg.msg_iovlen = (len == 0) ? 1 : 2;
+    while (msg.msg_iovlen > 0) {
+        const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            // Part of the frame may be out, and nothing can follow it.
+            ::shutdown(fd, SHUT_RDWR);
+            return false;
+        }
+        // A signal can cut a blocking send short; drop what went out.
+        auto sent = static_cast<std::size_t>(n);
+        while (msg.msg_iovlen > 0 && sent >= msg.msg_iov->iov_len) {
+            sent -= msg.msg_iov->iov_len;
+            ++msg.msg_iov;
+            --msg.msg_iovlen;
+        }
+        if (msg.msg_iovlen > 0) {
+            msg.msg_iov->iov_base = static_cast<std::uint8_t*>(msg.msg_iov->iov_base) + sent;
+            msg.msg_iov->iov_len -= sent;
+        }
+    }
+    return true;
 }
 
 }  // namespace leviathan::clipboard_helper

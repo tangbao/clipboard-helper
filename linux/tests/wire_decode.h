@@ -204,6 +204,30 @@ constexpr int kSetClipboard = 1, kAnnounceDelayed = 2, kChanged = 10, kDataReque
               kError = 13, kReady = 14, kChunkRequest = 15, kChunkData = 16, kProgress = 17;
 constexpr int kText = 1, kImage = 2, kFiles = 3;
 
+// ─── Reference encoding of outbound frames ───────────────────────────────
+
+// FILE_CHUNK_DATA built the plain way, sub-message first and then wrapped.
+// Production code writes both levels into one buffer and must produce the
+// same bytes.
+inline std::vector<std::uint8_t> ReferenceChunk(const std::string& transfer_id,
+                                                const std::string& file_id,
+                                                std::uint64_t offset, const std::string& data,
+                                                bool is_last, const std::string& error,
+                                                std::uint64_t timestamp) {
+    pw::Writer sub;
+    sub.WriteStringField(1, transfer_id);
+    sub.WriteStringField(2, file_id);
+    sub.WriteUint64Field(3, offset);
+    sub.WriteStringField(4, data);
+    sub.WriteBoolField(5, is_last);
+    sub.WriteStringField(6, error);
+    pw::Writer w;
+    w.WriteEnumField(1, kChunkData);
+    w.WriteSubMessageField(9, sub.take());
+    w.WriteUint64Field(7, timestamp);
+    return w.take();
+}
+
 // ─── Builders for inbound frames ─────────────────────────────────────────
 
 inline std::vector<std::uint8_t> Envelope(int type, std::uint32_t sub_field = 0,

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -39,6 +40,7 @@ std::vector<std::uint8_t> EncodeClipboardContentText(const std::string& utf8) {
     // with the alternate outer type rather than adding a near-duplicate
     // public encoder to the codec API surface.
     proto_wire::Writer inner;
+    inner.Reserve(utf8.size() + 32);
     inner.WriteEnumField(proto::kCDFieldContentType,
                          static_cast<std::int32_t>(proto::ClipboardContentType::Text));
     if (!utf8.empty()) {
@@ -48,6 +50,7 @@ std::vector<std::uint8_t> EncodeClipboardContentText(const std::string& utf8) {
     }
 
     proto_wire::Writer w;
+    w.Reserve(inner.bytes().size() + 32);
     w.WriteEnumField(proto::kFieldType,
                      static_cast<std::int32_t>(proto::HelperMessageType::ClipboardContent));
     w.WriteSubMessageField(proto::kFieldClipboardData, inner.take());
@@ -94,10 +97,14 @@ std::string Basename(const std::string& path) {
 
 Dispatcher::Dispatcher(ClipboardManager* clipboard,
                        SocketServer*     socket,
-                       std::function<void()> on_shutdown_request)
+                       std::function<void()> on_shutdown_request,
+                       NowFn                 now,
+                       std::chrono::milliseconds transfer_idle)
     : clipboard_(clipboard),
       socket_(socket),
-      on_shutdown_request_(std::move(on_shutdown_request)) {}
+      on_shutdown_request_(std::move(on_shutdown_request)),
+      now_(std::move(now)),
+      transfer_idle_(transfer_idle) {}
 
 Dispatcher::~Dispatcher() {
     Detach();
@@ -194,7 +201,8 @@ void Dispatcher::OnLocalFilesChanged(const std::vector<std::string>& abs_paths) 
 
         if (!metas.empty()) joined += '\n';
         joined += path;
-        files[meta.file_id] = LocalFile{path, meta.is_directory};
+        files.insert_or_assign(
+            meta.file_id, LocalFile{path, meta.is_directory, meta.file_size, FileVersion(st)});
         metas.push_back(std::move(meta));
     }
 
@@ -297,6 +305,12 @@ std::vector<std::uint8_t> Dispatcher::Handle(const std::vector<std::uint8_t>& fr
             // ERROR reply would look like a failed transfer to the parent.
             LH_LOG_DEBUG("Dispatcher: FILE_TRANSFER_PROGRESS ignored (no progress UI on Linux)");
             return {};
+        case proto::HelperMessageType::Error:
+            // How leviathan answers a DATA_REQUEST it cannot serve. No reply:
+            // errors must not bounce between the two sides.
+            LH_LOG_WARN("Dispatcher: ERROR from the parent");
+            if (clipboard_ != nullptr) clipboard_->ProvideError();
+            return {};
         default: {
             std::ostringstream m;
             m << "Dispatcher: unknown HelperMessageType=" << static_cast<int>(msg.type);
@@ -394,6 +408,60 @@ std::vector<std::uint8_t> Dispatcher::HandleGetClipboard() {
     return EncodeClipboardContentText(text.value_or(""));
 }
 
+Dispatcher::Transfer* Dispatcher::FindTransfer(const std::string& key) {
+    const auto it = transfer_index_.find(key);
+    return it == transfer_index_.end() ? nullptr : &*it->second;
+}
+
+void Dispatcher::Transfer::Served(std::uint64_t begin, std::uint64_t end) {
+    // Reading in any order needs few ranges. A reader that needs more loses
+    // some, and so counts as running until it is idle.
+    constexpr std::size_t kMaxRanges = 64;
+    if (begin >= end) return;
+    auto it = served.upper_bound(begin);
+    if (it != served.begin() && std::prev(it)->second >= begin) --it;
+    while (it != served.end() && it->first <= end) {
+        begin = std::min(begin, it->first);
+        end   = std::max(end, it->second);
+        it    = served.erase(it);
+    }
+    served.emplace(begin, end);
+    if (served.size() > kMaxRanges) served.erase(std::prev(served.end()));
+}
+
+bool Dispatcher::Transfer::Complete() const {
+    // The end of the file alone would not do: with several requests on their
+    // way it can be served before the middle.
+    if (version.size <= 0) return true;
+    return served.size() == 1 && served.begin()->first == 0 &&
+           served.begin()->second >= static_cast<std::uint64_t>(version.size);
+}
+
+bool Dispatcher::IsOver(const Transfer& t) const {
+    // SOURCE_CHANGED makes the receiver stop for good. An answer to offset 0
+    // does not count: that was another paste, not the running transfer.
+    return t.Ended() || now_() - t.last_request >= transfer_idle_;
+}
+
+void Dispatcher::RemoveTransfer(std::list<Transfer>::iterator it) {
+    transfer_index_.erase(it->key);
+    transfers_.erase(it);
+}
+
+Dispatcher::Transfer& Dispatcher::AddTransfer(const std::string& key, const std::string& path,
+                                              const FileVersion& version) {
+    if (transfers_.size() >= kMaxTransfers) {
+        // The oldest one known to have ended. Failing that the oldest: it may
+        // only be paused, and would then go on without its version.
+        const auto ended = std::find_if(transfers_.rbegin(), transfers_.rend(),
+                                        [](const Transfer& t) { return t.Ended(); });
+        RemoveTransfer(std::prev(ended != transfers_.rend() ? ended.base() : transfers_.end()));
+    }
+    transfers_.push_front(Transfer{key, path, version, false, false, now_(), 1, {}});
+    transfer_index_[key] = transfers_.begin();
+    return transfers_.front();
+}
+
 std::vector<std::uint8_t> Dispatcher::HandleFileChunkRequest(const std::uint8_t* data,
                                                              std::size_t         len) {
     if (data == nullptr) {
@@ -415,14 +483,31 @@ std::vector<std::uint8_t> Dispatcher::HandleFileChunkRequest(const std::uint8_t*
                                                    nullptr, 0, /*is_last=*/true, why);
     };
 
+    const auto changed = [&fail](const char* how) {
+        return fail(std::string(proto::kErrorSourceChanged) + ": " + how);
+    };
+
+    // Length first, so that no two pairs give the same key.
+    const std::string key =
+        std::to_string(req.transfer_id.size()) + ':' + req.transfer_id + req.file_id;
+
     // Resolve the id against the last reported local copy only; the
     // request never supplies a path.
     std::optional<LocalFile> file;
+    bool                     replaced = false;
     {
         std::lock_guard<std::mutex> g(files_mu_);
         const auto it = local_files_.find(req.file_id);
         if (it != local_files_.end()) file = it->second;
+        if (Transfer* t = req.offset != 0 ? FindTransfer(key) : nullptr) {
+            t->last_request = now_();
+            // It had everything, so this is another reader.
+            if (t->Complete()) ++t->readers;
+            replaced        = file && file->abs_path != t->path;
+            if (replaced) t->notified = true;
+        }
     }
+    if (replaced) return changed("clipboard replaced");
     if (!file) return fail("unknown file_id");
     if (file->is_directory) return fail("file_id refers to a directory");
 
@@ -437,19 +522,50 @@ std::vector<std::uint8_t> Dispatcher::HandleFileChunkRequest(const std::uint8_t*
         const int err = errno;
         return fail(std::string("open failed: ") + std::strerror(err));
     }
-    // Size from the open file, not the copy-time stat: the file may
-    // have changed since, and is_last must match what we can read now.
     struct stat st {};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
         return fail(std::string("fstat failed: ") + std::strerror(err));
     }
+    const FileVersion   version(st);
+    const std::uint64_t size = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+    const char*         change = nullptr;
+    bool                begins = false;  // offset 0 and no earlier paste is running
+    {
+        std::lock_guard<std::mutex> g(files_mu_);
+        const auto                  it = local_files_.find(req.file_id);
+        if (it == local_files_.end() || it->second.abs_path != file->abs_path) {
+            change = "clipboard replaced";
+        } else {
+            Transfer*  t    = FindTransfer(key);
+            const bool same = t != nullptr && t->path == file->abs_path && t->version == version;
+            if (req.offset != 0) {
+                // Without a record the transfer began before we knew of it
+                // (resumed on a new helper): go by what was reported.
+                if (t != nullptr ? (t->changed || !same) : it->second.version != version) {
+                    change = "modified";
+                    if (t != nullptr) t->changed = t->notified = true;
+                }
+            } else if (begins = t == nullptr || IsOver(*t); !same && !begins) {
+                // Starting over with the new contents would move the running
+                // transfer, which has the same id, to them as well.
+                change     = "modified";
+                t->changed = true;
+            } else if (S_ISREG(st.st_mode) && it->second.size != size) {
+                // The receiver goes by the announced size.
+                change = "size differs from the copied one";
+            }
+        }
+    }
+    if (change != nullptr) {
+        ::close(fd);
+        return changed(change);
+    }
     if (!S_ISREG(st.st_mode)) {
         ::close(fd);
         return fail("not a regular file");
     }
-    const std::uint64_t size = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
     if (req.offset > size) {
         ::close(fd);
         return fail("offset beyond end of file");
@@ -457,39 +573,72 @@ std::vector<std::uint8_t> Dispatcher::HandleFileChunkRequest(const std::uint8_t*
 
     const auto to_read = static_cast<std::size_t>(
         std::min<std::uint64_t>(want, size - req.offset));
-    std::vector<std::uint8_t> buf(to_read);
-    std::size_t got     = 0;
-    bool        hit_eof = false;
+    const bool is_last = req.offset + to_read >= size;
+
+    // Read into the reply frame itself; a chunk is up to 4 MiB and going
+    // through a buffer of its own costs an allocation and a copy each time.
+    std::size_t data_pos = 0;
+    auto        frame    = dispatch_codec::EncodeFileChunkFrame(
+        req.transfer_id, req.file_id, req.offset, to_read, is_last, data_pos);
+    std::uint8_t* const buf = frame.data() + data_pos;
+    std::size_t         got = 0;
     while (got < to_read) {
-        const ssize_t n = ::pread(fd, buf.data() + got, to_read - got,
+        const ssize_t n = ::pread(fd, buf + got, to_read - got,
                                   static_cast<off_t>(req.offset + got));
         if (n > 0) {
             got += static_cast<std::size_t>(n);
             continue;
         }
-        if (n == 0) {
-            // Truncated since fstat: what we have is all there is.
-            hit_eof = true;
-            break;
-        }
+        if (n == 0) break;  // shorter than its size says; handled below
         if (errno == EINTR) continue;
         const int err = errno;
         ::close(fd);
         return fail(std::string("read failed: ") + std::strerror(err));
     }
+    // Again after reading: a write in between may be half in the chunk.
+    struct stat after {};
+    const bool  modified = ::fstat(fd, &after) != 0 || version != FileVersion(after);
     ::close(fd);
-    buf.resize(got);
-
-    const bool is_last = hit_eof || (req.offset + got >= size);
+    const bool last = is_last || got < to_read;
     {
+        std::lock_guard<std::mutex> g(files_mu_);
+        Transfer*                   t = FindTransfer(key);
+        if (!modified) {
+            if (begins && t != nullptr) {
+                RemoveTransfer(transfer_index_[key]);
+                t = nullptr;
+            }
+            if (t == nullptr) {
+                t = &AddTransfer(key, file->abs_path, version);
+            } else {
+                transfers_.splice(transfers_.begin(), transfers_, transfer_index_[key]);
+                if (req.offset == 0) ++t->readers;
+            }
+            t->changed      = false;
+            t->last_request = now_();
+            t->Served(req.offset, last ? size : req.offset + got);
+        } else if (t != nullptr) {
+            t->changed = true;
+            if (req.offset != 0) t->notified = true;
+        }
+    }
+    if (modified) return changed("modified");
+
+    if (got < to_read) {
+        // Unchanged and still short: sysfs and some FUSE files report a size
+        // they don't have. What we have is all there is. The frame announces
+        // to_read bytes, so it has to be encoded again with the real length.
+        frame = dispatch_codec::EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
+                                                    buf, got, /*is_last=*/true,
+                                                    /*error_msg=*/"");
+    }
+    if (VerboseEnabled()) {
         std::ostringstream m;
         m << "Dispatcher: served chunk file_id=" << req.file_id << " offset=" << req.offset
-          << " len=" << got << " is_last=" << (is_last ? "true" : "false");
+          << " len=" << got << " is_last=" << (last ? "true" : "false");
         LH_LOG_DEBUG(m.str());
     }
-    return dispatch_codec::EncodeFileChunkData(req.transfer_id, req.file_id, req.offset,
-                                               buf.data(), buf.size(), is_last,
-                                               /*error_msg=*/"");
+    return frame;
 }
 
 std::vector<std::uint8_t> Dispatcher::HandleShutdown() {

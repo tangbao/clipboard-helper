@@ -62,6 +62,11 @@ public:
     // are treated as protocol corruption — connection is closed.
     static constexpr std::size_t kMaxFrameSize = 16 * 1024 * 1024;
 
+    // The receive buffer is reused between frames up to this capacity and
+    // released above it, so one large SET_CLIPBOARD does not hold on to
+    // its memory for the rest of the session.
+    static constexpr std::size_t kKeepBufferSize = 1024 * 1024;
+
     SocketServer();
     ~SocketServer();
 
@@ -103,7 +108,6 @@ public:
 private:
     void WorkerLoop();
     bool ReadExact(int fd, void* buf, std::size_t len);
-    bool WriteExact(int fd, const void* buf, std::size_t len);
     bool ReadFrame(int fd, std::vector<std::uint8_t>& out);
     bool WriteFrame(int fd, const std::uint8_t* data, std::size_t len);
 
@@ -122,9 +126,13 @@ private:
     // the worker observes the resulting accept() failure and exits.
     std::atomic<int>   listen_fd_{-1};
 
-    // client_fd_ is set by the worker after accept(); SendFrame()
-    // synchronises on send_mutex_ before writing. The worker resets it
-    // to -1 on disconnect / error.
+    // Serialises whole frames. Held while a send blocks on a parent that is
+    // not reading, so Stop() must never wait for it.
+    std::mutex         write_mutex_;
+
+    // Guards client_fd_ and is only ever held briefly. The worker sets the
+    // fd after accept() and resets it, holding write_mutex_ as well, before
+    // closing it: a sender's fd stays valid for as long as it is writing.
     std::mutex         client_mutex_;
     int                client_fd_{-1};
 };

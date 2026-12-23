@@ -8,11 +8,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -336,4 +340,278 @@ TEST(SocketServer, SplitFrameReassembledByReadExact) {
     }
     ::close(cfd);
     s.Stop();
+}
+
+// ─── Large frames: partial writes, closed peers, buffer lifetime ─────────
+
+namespace {
+
+std::vector<std::uint8_t> Pattern(std::size_t n) {
+    std::vector<std::uint8_t> v(n);
+    for (std::size_t i = 0; i < n; ++i) v[i] = static_cast<std::uint8_t>((i * 31 + i / 251) & 0xFF);
+    return v;
+}
+
+// Server side of the connection on `path`. Only valid inside on_connect,
+// which runs right after accept(). The listener shares the name, hence the
+// SO_ACCEPTCONN check.
+int AcceptedFd(const std::string& path) {
+    for (int fd = 3; fd < 1024; ++fd) {
+        sockaddr_un addr{};
+        socklen_t   len       = sizeof(addr);
+        int         listening = 1;
+        socklen_t   opt_len   = sizeof(listening);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0 &&
+            addr.sun_family == AF_UNIX && path == addr.sun_path &&
+            ::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &opt_len) == 0 &&
+            listening == 0) {
+            return fd;
+        }
+    }
+    return -1;
+}
+
+// Connected client that gives up instead of hanging when bytes are missing.
+int ClientWithTimeout(const std::string& path) {
+    const int     fd = ClientConnectWithRetry(path, std::chrono::seconds(2));
+    const timeval timeout{5, 0};
+    if (fd >= 0) ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    return fd;
+}
+
+std::atomic<int> g_signals{0};
+
+}  // namespace
+
+// With the smallest send buffer the sender is asleep inside sendmsg nearly all
+// the time, and a signal makes it return with only part of the frame written.
+TEST(SocketServer, InterruptedPartialWritesDeliverTheWholeFrame) {
+    const auto        path = MakeSocketPath("partial-write");
+    std::atomic<bool> small_buffer{false};
+    SocketServer      s;
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; },
+                        [&]() {
+                            const int size = 1;  // the kernel rounds up to its minimum
+                            small_buffer = ::setsockopt(AcceptedFd(path), SOL_SOCKET, SO_SNDBUF,
+                                                        &size, sizeof(size)) == 0;
+                            return std::vector<std::uint8_t>{0x01};
+                        }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    std::vector<std::uint8_t> greeting;
+    ASSERT_TRUE(ReadOneFrame(cfd, greeting));
+    EXPECT_TRUE(small_buffer.load());
+
+    struct sigaction sa {}, old {};
+    sa.sa_handler = [](int) { g_signals.fetch_add(1); };
+    sigemptyset(&sa.sa_mask);
+    ASSERT_EQ(::sigaction(SIGUSR1, &sa, &old), 0);
+    g_signals = 0;
+
+    const auto        payload = Pattern(2 * 1024 * 1024 + 7);
+    std::atomic<bool> sent{false};
+    std::thread       sender([&] { sent = s.SendFrame(payload); });
+
+    std::uint8_t header[4];
+    bool         ok = ReadAll(cfd, header, sizeof(header));
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(static_cast<std::size_t>(ReadLengthLE(header)), payload.size());
+    std::vector<std::uint8_t> got(payload.size());
+    for (std::size_t pos = 0; ok && pos < got.size();) {
+        const std::size_t n = std::min<std::size_t>(32 * 1024, got.size() - pos);
+        // Let the sender fill the buffer and fall asleep, then interrupt it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ::pthread_kill(sender.native_handle(), SIGUSR1);
+        ok = ReadAll(cfd, got.data() + pos, n);
+        pos += n;
+    }
+    if (!ok) ::shutdown(cfd, SHUT_RDWR);  // frees a sender that is still blocked
+    sender.join();
+    ::sigaction(SIGUSR1, &old, nullptr);
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(sent.load());
+    EXPECT_GT(g_signals.load(), 0);
+    EXPECT_TRUE(got == payload);
+
+    // The stream is still in step for the next frame.
+    const std::vector<std::uint8_t> next{9, 8, 7};
+    std::vector<std::uint8_t>       got_next;
+    EXPECT_TRUE(s.SendFrame(next));
+    EXPECT_TRUE(ReadOneFrame(cfd, got_next));
+    EXPECT_EQ(got_next, next);
+    ::close(cfd);
+    s.Stop();
+}
+
+// SIGPIPE keeps its default action here: a send without MSG_NOSIGNAL would
+// kill the test process.
+TEST(SocketServer, PeerClosingMidFrameFailsTheSend) {
+    const auto        path = MakeSocketPath("peer-closes");
+    std::atomic<int>  disconnected{0};
+    SocketServer      s;
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; },
+                        []() { return std::vector<std::uint8_t>{0x01}; },
+                        [&] { ++disconnected; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    std::vector<std::uint8_t> greeting;
+    ASSERT_TRUE(ReadOneFrame(cfd, greeting));
+
+    std::atomic<bool> sent{true};
+    std::thread       sender([&] { sent = s.SendFrame(Pattern(8 * 1024 * 1024)); });
+    std::uint8_t      some[1000];
+    EXPECT_TRUE(ReadAll(cfd, some, sizeof(some)));
+    ::close(cfd);
+    sender.join();
+    EXPECT_FALSE(sent.load());
+
+    for (int i = 0; i < 200 && disconnected.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    s.Stop();
+    EXPECT_EQ(disconnected.load(), 1);
+}
+
+TEST(SocketServer, PeerClosingMidReplyEndsTheSession) {
+    const auto        path = MakeSocketPath("peer-closes-reply");
+    std::atomic<int>  disconnected{0};
+    SocketServer      s;
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>&) { return Pattern(8 * 1024 * 1024); },
+                        []() { return std::vector<std::uint8_t>{}; },
+                        [&] { ++disconnected; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    const std::uint8_t request[] = {1, 0, 0, 0, 0x55};
+    ASSERT_TRUE(WriteAll(cfd, request, sizeof(request)));
+    std::uint8_t some[1000];
+    EXPECT_TRUE(ReadAll(cfd, some, sizeof(some)));
+    ::close(cfd);
+    for (int i = 0; i < 200 && disconnected.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    s.Stop();
+    EXPECT_EQ(disconnected.load(), 1);
+}
+
+TEST(SocketServer, SendFrameSizeLimits) {
+    const auto   path = MakeSocketPath("size-limits");
+    SocketServer s;
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; },
+                        []() { return std::vector<std::uint8_t>{0x01}; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    std::vector<std::uint8_t> frame;
+    ASSERT_TRUE(ReadOneFrame(cfd, frame));
+
+    // Over the cap: refused without a single byte on the wire, so the empty
+    // frame after it is the next thing the client sees.
+    EXPECT_FALSE(s.SendFrame(std::vector<std::uint8_t>(SocketServer::kMaxFrameSize + 1)));
+    EXPECT_TRUE(s.SendFrame({}));
+    ASSERT_TRUE(ReadOneFrame(cfd, frame));
+    EXPECT_TRUE(frame.empty());
+
+    const auto        largest = Pattern(SocketServer::kMaxFrameSize);
+    std::atomic<bool> sent{false};
+    std::thread       sender([&] { sent = s.SendFrame(largest); });
+    const bool        ok = ReadOneFrame(cfd, frame);
+    if (!ok) ::shutdown(cfd, SHUT_RDWR);
+    sender.join();
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(sent.load());
+    EXPECT_TRUE(frame == largest);
+    ::close(cfd);
+    s.Stop();
+}
+
+TEST(SocketServer, LargeInboundFrameDoesNotPinItsBuffer) {
+    const auto   path = MakeSocketPath("buffer-release");
+    SocketServer s;
+    // Replies with the capacity of the buffer the frame arrived in.
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>& in) {
+                            std::vector<std::uint8_t> out(4);
+                            WriteLengthLE(out.data(), static_cast<std::uint32_t>(in.capacity()));
+                            return out;
+                        },
+                        []() { return std::vector<std::uint8_t>{}; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+
+    std::uint32_t capacity[2] = {0, 0};
+    const std::size_t sizes[2] = {8 * 1024 * 1024, 16};
+    for (int i = 0; i < 2; ++i) {
+        const auto                payload = Pattern(sizes[i]);
+        std::uint8_t              header[4];
+        std::vector<std::uint8_t> reply;
+        WriteLengthLE(header, static_cast<std::uint32_t>(payload.size()));
+        ASSERT_TRUE(WriteAll(cfd, header, sizeof(header)));
+        ASSERT_TRUE(WriteAll(cfd, payload.data(), payload.size()));
+        ASSERT_TRUE(ReadOneFrame(cfd, reply));
+        ASSERT_EQ(reply.size(), static_cast<std::size_t>(4));
+        capacity[i] = ReadLengthLE(reply.data());
+    }
+    EXPECT_GE(static_cast<std::size_t>(capacity[0]), sizes[0]);
+    EXPECT_LE(static_cast<std::size_t>(capacity[1]), SocketServer::kKeepBufferSize);
+    ::close(cfd);
+    s.Stop();
+}
+
+TEST(SocketServer, PeerClosingMidRequestNeverReachesTheHandler) {
+    const auto       path = MakeSocketPath("peer-closes-request");
+    std::atomic<int> disconnected{0}, handled{0};
+    SocketServer     s;
+    ASSERT_TRUE(s.Start(path,
+                        [&](const std::vector<std::uint8_t>&) {
+                            ++handled;
+                            return std::vector<std::uint8_t>{};
+                        },
+                        []() { return std::vector<std::uint8_t>{}; },
+                        [&] { ++disconnected; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    std::uint8_t header[4];
+    WriteLengthLE(header, 1000);
+    ASSERT_TRUE(WriteAll(cfd, header, sizeof(header)));
+    ASSERT_TRUE(WriteAll(cfd, Pattern(999).data(), 999));
+    ::close(cfd);
+    for (int i = 0; i < 200 && disconnected.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    s.Stop();
+    EXPECT_EQ(disconnected.load(), 1);
+    EXPECT_EQ(handled.load(), 0);
+}
+
+// The parent is alive but does not read: quitting must not wait for it.
+TEST(SocketServer, StopEndsASendTheParentIsNotReading) {
+    const auto   path = MakeSocketPath("stop-blocked-send");
+    SocketServer s;
+    ASSERT_TRUE(s.Start(path,
+                        [](const std::vector<std::uint8_t>&) { return std::vector<std::uint8_t>{}; },
+                        []() { return std::vector<std::uint8_t>{0x01}; }));
+    const int cfd = ClientWithTimeout(path);
+    ASSERT_TRUE(cfd >= 0);
+    std::vector<std::uint8_t> greeting;
+    ASSERT_TRUE(ReadOneFrame(cfd, greeting));
+
+    std::atomic<bool> sent{true}, stopped{false};
+    std::thread       sender([&] { sent = s.SendFrame(Pattern(8 * 1024 * 1024)); });
+    std::uint8_t      header[4];
+    EXPECT_TRUE(ReadAll(cfd, header, sizeof(header)));  // the send is under way
+    std::thread stopper([&] {
+        s.Stop();
+        stopped = true;
+    });
+    for (int i = 0; i < 300 && !stopped.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(stopped.load());
+    ::close(cfd);  // lets a stuck Stop() finish, so a failure is not a hang
+    stopper.join();
+    sender.join();
+    EXPECT_FALSE(sent.load());
 }

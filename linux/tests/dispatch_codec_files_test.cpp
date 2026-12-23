@@ -4,6 +4,7 @@
 
 #include "dispatch_codec.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -244,4 +245,108 @@ TEST(CodecFiles, ParseChunkRequestSkipsUnknownFields) {
     ASSERT_TRUE(cc::ParseFileChunkRequest(body.data(), body.size(), r));
     EXPECT_EQ(r.file_id, std::string("5"));
     EXPECT_EQ(r.offset, static_cast<std::uint64_t>(77));
+}
+
+// ─── Exact bytes ─────────────────────────────────────────────────────────
+
+namespace {
+
+std::string Payload(std::size_t n) {
+    std::string s(n, '\0');
+    for (std::size_t i = 0; i < n; ++i) s[i] = static_cast<char>((i * 131 + 5) & 0xFF);
+    return s;
+}
+
+const std::uint8_t* U8(const std::string& s) {
+    return reinterpret_cast<const std::uint8_t*>(s.data());
+}
+
+// Data lengths around every point where the length prefix of the data or of
+// the sub-message grows by a byte.
+std::vector<std::size_t> InterestingLengths() {
+    std::vector<std::size_t> v{0, 1, 2};
+    for (std::size_t n = 90; n <= 130; ++n) v.push_back(n);
+    for (std::size_t n = 16340; n <= 16390; ++n) v.push_back(n);
+    for (std::size_t n = 2097152 - 30; n <= 2097152 + 1; n += 6) v.push_back(n);
+    v.push_back(4 * 1024 * 1024);
+    return v;
+}
+
+}  // namespace
+
+TEST(CodecFiles, ChunkDataBytesMatchReference) {
+    for (const std::size_t n : InterestingLengths()) {
+        const std::string data = Payload(n);
+        for (const bool last : {false, true}) {
+            const auto got = cc::EncodeFileChunkData("tx-1", "7", 1ull << 33, U8(data), n, last,
+                                                     "", StubClock);
+            ASSERT_TRUE(got == wt::ReferenceChunk("tx-1", "7", 1ull << 33, data, last, "",
+                                                  StubClock()));
+        }
+    }
+}
+
+TEST(CodecFiles, ChunkFrameFilledInPlaceMatchesReference) {
+    for (const std::size_t n : InterestingLengths()) {
+        const std::string data = Payload(n);
+        std::size_t       pos  = 0;
+        auto got = cc::EncodeFileChunkFrame("tx-1", "7", 42, n, n % 2 == 0, pos, StubClock);
+        ASSERT_TRUE(pos <= got.size() && n <= got.size() - pos);
+        std::copy(data.begin(), data.end(), got.begin() + static_cast<std::ptrdiff_t>(pos));
+        ASSERT_TRUE(got == wt::ReferenceChunk("tx-1", "7", 42, data, n % 2 == 0, "",
+                                              StubClock()));
+    }
+}
+
+TEST(CodecFiles, ChunkErrorAndEmptyFieldsMatchReference) {
+    for (const std::size_t n : {0u, 1u, 127u, 128u, 300u, 20000u}) {
+        const std::string text(n, 'e');
+        // Long error, long ids, and all of them empty.
+        EXPECT_TRUE(cc::EncodeFileChunkData("t", "9", 3, nullptr, 0, true, text, StubClock) ==
+                    wt::ReferenceChunk("t", "9", 3, "", true, text, StubClock()));
+        EXPECT_TRUE(cc::EncodeFileChunkData(text, text, 0, nullptr, 0, false, "", StubClock) ==
+                    wt::ReferenceChunk(text, text, 0, "", false, "", StubClock()));
+    }
+    // A null pointer means "no data" whatever the length says.
+    EXPECT_TRUE(cc::EncodeFileChunkData("t", "9", 3, nullptr, 50, true, "", StubClock) ==
+                wt::ReferenceChunk("t", "9", 3, "", true, "", StubClock()));
+}
+
+TEST(CodecFiles, ChangedPayloadBytesMatchReference) {
+    for (const std::size_t n : InterestingLengths()) {
+        const std::string data = Payload(n);
+        for (const std::string& hash : {std::string(), std::string(64, 'a')}) {
+            for (const int type : {wt::kText, wt::kImage}) {
+                pw::Writer sub;
+                sub.WriteEnumField(1, type);
+                sub.WriteStringField(2, data);
+                sub.WriteStringField(3, hash);
+                pw::Writer w;
+                w.WriteEnumField(1, wt::kChanged);
+                w.WriteSubMessageField(2, sub.take());
+                w.WriteUint64Field(7, StubClock());
+                const auto got =
+                    type == wt::kText
+                        ? cc::EncodeClipboardChangedText(data, hash, StubClock)
+                        : cc::EncodeClipboardChangedImage(
+                              std::vector<std::uint8_t>(data.begin(), data.end()), hash,
+                              StubClock);
+                ASSERT_TRUE(got == w.bytes());
+            }
+        }
+    }
+}
+
+// A field written after the payload into a buffer that is exactly full
+// doubles the allocation and copies the payload once more.
+TEST(CodecFiles, LargePayloadIsNotReallocated) {
+    const std::string data  = Payload(1024 * 1024);
+    const std::size_t limit = data.size() + 1024;
+    EXPECT_LT(cc::EncodeFileChunkData("t", "0", 0, U8(data), data.size(), true, "").capacity(),
+              limit);
+    EXPECT_LT(cc::EncodeClipboardChangedText(data, std::string(64, 'a')).capacity(), limit);
+    EXPECT_LT(cc::EncodeClipboardChangedImage(
+                  std::vector<std::uint8_t>(data.begin(), data.end()), std::string(64, 'a'))
+                  .capacity(),
+              limit);
 }

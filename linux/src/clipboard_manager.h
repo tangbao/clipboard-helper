@@ -70,9 +70,22 @@ public:
     // the current pending announcement, the data is discarded silently
     // (and an internal counter / log is emitted so the discard is
     // observable). This is the same content_hash discipline the
-    // macOS / Windows helpers enforce.
+    // macOS / Windows helpers enforce. Empty `data` means the parent could
+    // not fetch the content: the waiting paste ends empty and the next one
+    // asks again.
     virtual void ProvideData(const std::string&            content_hash,
                              const std::vector<std::uint8_t>& data) = 0;
+
+    // The parent answered a data request with an ERROR, which names no
+    // content_hash. Ends a waiting paste only when it is certain that its
+    // own request failed. Callable from any thread.
+    virtual void ProvideError() {}
+
+    // The parent is gone or the helper is about to quit: end every paste
+    // still waiting for ProvideData, and don't start waiting again. The X11
+    // backend waits on the Qt main thread, so quitting would otherwise hang
+    // until the wait times out. Callable from any thread.
+    virtual void CancelPendingRenders() {}
 
     // ── Inbound (OS clipboard → parent) ─────────────────────────────
 

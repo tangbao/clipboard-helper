@@ -82,6 +82,35 @@ Or via the wrapper:
 
 The binary lands at `build/clipboard-helper`.
 
+## Benchmark
+
+`helper_bench` measures the path between "the backend saw a copy" and the
+parent's socket: file lists, `FILE_CHUNK_REQUEST` at several chunk sizes and
+depths, many small files, text, and image conversion. The real executable needs
+a display and another application that copies, so the benchmark starts itself as
+a second process with the production `SocketServer`, `Dispatcher` and image code
+and a scripted clipboard backend. The Wayland and X11 transfers themselves are
+not covered. Every scenario checks the bytes it receives.
+
+```bash
+./build/helper_bench                      # all scenarios
+./build/helper_bench --filter file-read   # some of them; --list names them
+./build/helper_bench --smoke              # each once, only the checks (run by ctest)
+```
+
+To compare with older code, build the same benchmark against its sources. The
+rounds alternate between the two processes:
+
+```bash
+git worktree add ../../helper-old <commit>
+cmake -S . -B build-old -DCMAKE_BUILD_TYPE=Release -DCH_BUILD_TESTS=OFF \
+      -DCH_BENCH_SOURCE_DIR="$(realpath ../../helper-old)/linux/src"
+cmake --build build-old --target helper_bench -j
+./build/helper_bench --baseline build-old/helper_bench --max-regression 25
+```
+
+`-DCH_BUILD_BENCH=OFF` leaves the benchmark out of the build.
+
 ## Run
 
 ```bash
@@ -112,8 +141,24 @@ Inherited from `macos/` and `windows/` — these are NOT negotiable:
 
 | Layer | text/image wait | files wait |
 |---|---|---|
-| Linux helper | 10 s | 300 s |
+| Linux helper, Wayland | 10 s | 300 s |
+| Linux helper, X11 | 10 s | 10 s (the wait blocks the Qt main thread; late data serves the next paste) |
 | Shen (parent) | 10 s | 120 s |
+
+4. **An empty `PROVIDE_DATA` or an `ERROR` answers a `DATA_REQUEST` that failed**: the waiting paste ends empty and the next one sends a new `DATA_REQUEST`. Neither says which request it belongs to, so while an older request is still unanswered the paste keeps waiting until all of them are accounted for. On X11 a failure is remembered for 1.5 s, because one paste asks for several targets and each would block again.
+
+## Interrupted and changed file transfers
+
+`FILE_CHUNK_REQUEST` is stateless apart from the check below: any offset can be asked for again, also from a new helper process after the same files were reported again. A receiver that asks for offset 0 again has to discard what it already has: the file may have changed, and offset 0 starts over with its new contents. An error other than `SOURCE_CHANGED` answers one chunk only.
+
+A source file that changes during a transfer cancels it. The answer is an empty `FILE_CHUNK_DATA` with `is_last` and an `error` starting with `SOURCE_CHANGED`; the receiver must neither retry nor resume. "Changed" means a different device, inode, size or modification time than at the start of the transfer, checked before and after reading each chunk. A request at offset 0 starts a transfer with the file as it is then, so editing between copy and paste is fine as long as the announced size still holds. An id that now belongs to another file counts as changed too. While the clipboard holds text or an image there are no files to serve; the answer is then a plain "unknown file_id" error, and the same files copied again continue.
+
+The version is kept per `transfer_id` and `file_id`, for the last 1024 of them. The parent derives a `transfer_id` from path, size and modification time, so two pastes of one copy share it, and an edited file that is copied again gets another one. That is why a request at offset 0 for a changed file is accepted only when the previous transfer is over: every byte was served and only one paste had begun, it was told `SOURCE_CHANGED` at an offset above 0, or it asked for nothing for 60 s. A chunk above 0 that is asked for again after everything was served counts as another paste. Before that the answer is `SOURCE_CHANGED`, and the running transfer is cancelled too. So after a cancelled transfer the user can paste again at once.
+
+What this cannot notice:
+
+- **Edits across a helper restart.** A new process only knows the file as it is reported to it. A receiver that resumes there has to compare size and time stamps itself, or start over at offset 0.
+- **Writes that leave the modification time alone**: two within one clock tick of the file system, a time stamp set back on purpose, or `mmap` writes not flushed yet. `ctime` would show some of them, but `chmod` and extended attributes change it too and would cancel good transfers.
 
 ## Repo layout
 
@@ -131,15 +176,20 @@ linux/
 │   ├── dispatch_codec.cpp/.h    # encode/decode (independently testable)
 │   ├── socket_server.cpp/.h     # AF_UNIX listener + framing + worker thread
 │   ├── backend_detector.cpp/.h  # env var → backend choice
+│   ├── provide_wait.h           # what ends a wait for PROVIDE_DATA
 │   ├── parent_watchdog.cpp/.h   # prctl PR_SET_PDEATHSIG + /proc poll
 │   └── clipboard_manager.cpp/.h # Qt QClipboard wrapper [stub in P1]
+├── bench/
+│   └── helper_bench.cpp         # see "Benchmark"
 └── tests/
     ├── CMakeLists.txt
     ├── main.cpp
     ├── test_lite.h
     ├── proto_wire_test.cpp
     ├── dispatch_codec_test.cpp
+    ├── dispatch_files_test.cpp  # serving, resuming and cancelling file chunks
     ├── socket_server_test.cpp
+    ├── provide_wait_test.cpp
     ├── backend_detector_test.cpp
     └── log_test.cpp
 ```

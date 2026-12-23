@@ -106,6 +106,11 @@ constexpr std::uint32_t kFCDataFieldData       = 4;
 constexpr std::uint32_t kFCDataFieldIsLast     = 5;
 constexpr std::uint32_t kFCDataFieldError      = 6;
 
+// Start of HelperFileChunkData.error when the source file is no longer the
+// one the transfer began with. The receiver cancels the transfer: no retry,
+// no resume. Agreed between the helpers and their parents.
+constexpr const char* kErrorSourceChanged = "SOURCE_CHANGED";
+
 // HelperFileTransferProgress field numbers (Proto/clipboard_helper.proto).
 // The Linux helper accepts and ignores progress frames (no progress UI),
 // so nothing decodes these yet; listed so the constants don't drift.

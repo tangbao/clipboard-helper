@@ -285,6 +285,9 @@ int main(int argc, char** argv) {
         return 70;  // EX_SOFTWARE
     }
     g_sig_write_fd = sig_pipe[1];
+    // Pasters read our clipboard data from a pipe and may close it early;
+    // that has to be a failed write, not the end of the helper.
+    ::signal(SIGPIPE, SIG_IGN);
     InstallSignalHandler(SIGINT);
     InstallSignalHandler(SIGTERM);
     InstallSignalHandler(SIGHUP);
@@ -328,7 +331,8 @@ int main(int argc, char** argv) {
     }
     ch::SocketServer socket_server;
     ch::Dispatcher   dispatcher(clipboard.get(), &socket_server,
-                                /*on_shutdown_request=*/[&app] {
+                                /*on_shutdown_request=*/[&app, &clipboard] {
+                                    clipboard->CancelPendingRenders();
                                     // Called from the SocketServer worker thread on SHUTDOWN
                                     // frame; QuitAppSafely posts a queued metacall so we don't
                                     // touch QCoreApplication state from off-thread.
@@ -342,11 +346,12 @@ int main(int argc, char** argv) {
                 return dispatcher.Handle(frame);
             },
             [&dispatcher] { return dispatcher.OnConnect(); },
-            /*on_disconnect=*/[&app] {
+            /*on_disconnect=*/[&app, &clipboard] {
                 // Single-client model: when the parent disconnects (clean or
                 // crash), the helper has no reason to keep running. Post a
                 // quit so app.exec() returns and main proceeds to teardown.
                 LH_LOG_INFO("Client disconnected; quitting event loop");
+                clipboard->CancelPendingRenders();
                 QuitAppSafely(&app);
             })) {
         LH_LOG_ERROR("SocketServer::Start failed; aborting");
@@ -358,8 +363,9 @@ int main(int argc, char** argv) {
     // ── Parent watchdog ──
     ch::ParentWatchdog watchdog;
     if (args.parent_pid) {
-        watchdog.Start(*args.parent_pid, [&app] {
+        watchdog.Start(*args.parent_pid, [&app, &clipboard] {
             LH_LOG_INFO("Parent watchdog fired; quitting event loop");
+            clipboard->CancelPendingRenders();
             // QuitAppSafely is safe whether exec() has started yet or not —
             // if the parent died between fork() and here, Start() invokes
             // this callback synchronously *before* we reach app.exec(); a
