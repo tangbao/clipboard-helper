@@ -31,6 +31,9 @@ struct ClipboardHelperCommand: ParsableCommand {
 
     func run() throws {
         Log.verbose = verbose
+        // For the socket if SO_NOSIGPIPE cannot be set, and for stderr when
+        // the parent has closed its end of the pipe.
+        signal(SIGPIPE, SIG_IGN)
         Log.info("Starting clipboard-helper (mode: \(mode), socket: \(socket))")
 
         let app = NSApplication.shared
@@ -64,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var socketServer: SocketServer!
     private var pasteboardManager: PasteboardManager!
     private var fileTransferCoordinator: FileTransferCoordinator!
+    private var localFileChunkServer: LocalFileChunkServer!
     private var progressPanel: TransferProgressPanel?
     /// Pending main-queue work item for the 1.5s panel auto-dismiss.
     /// Held so we can cancel it if a new transfer starts before it fires —
@@ -126,12 +130,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Inject coordinator so it can write NSFilePromiseProviders (client mode)
         pasteboardManager.fileTransferCoordinator = fileTransferCoordinator
 
+        // Serves chunks of locally copied files (server mode)
+        localFileChunkServer = LocalFileChunkServer { [weak self] chunk in
+            guard let self = self else { return }
+            var msg = Leviathan_HelperMessage()
+            msg.type = .fileChunkData
+            msg.payload = .fileChunkData(chunk)
+            msg.timestamp = self.currentTimestamp()
+            self.socketServer.send(msg)
+        }
+
         // Initialize socket server
         socketServer = SocketServer(socketPath: socketPath)
 
         // Wire up callbacks
         pasteboardManager.onClipboardChanged = { [weak self] data in
             self?.handleLocalClipboardChanged(data)
+        }
+
+        // Fires before the copy is reported, so the first chunk request
+        // already finds its file.
+        pasteboardManager.onLocalFilesRead = { [weak self] urls, stamps in
+            self?.localFileChunkServer.setFiles(urls, stamps: stamps)
         }
 
         pasteboardManager.onDataRequest = { [weak self] request in
@@ -211,6 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         socketServer.onClientDisconnected = { [weak self] in
             Log.info("Parent disconnected, stopping pasteboard polling")
             self?.pasteboardManager.stopPolling()
+            // No one is left to answer; without this Finder's copy would
+            // hang until every request has timed out.
+            self?.fileTransferCoordinator.cancelAllDownloads()
+            self?.pasteboardManager.setParentConnected(false)
         }
 
         // Start listening
@@ -225,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         socketServer.onClientConnected = { [weak self] in
             guard let self = self else { return }
             Log.info("Parent connected")
+            self.pasteboardManager.setParentConnected(true)
             self.pasteboardManager.startPolling()
             self.sendReady()
         }
@@ -296,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .fileChunkRequest:
             if case .fileChunkRequest(let req) = message.payload {
-                handleIncomingFileChunkRequest(req)
+                localFileChunkServer.handle(req)
             }
 
         case .fileChunkData:
@@ -316,7 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - File chunk request (server mode — read local file)
+    // MARK: - File transfer progress
 
     /// Handle file transfer progress from the Go parent process.
     /// Shows or updates a floating progress panel during file downloads.
@@ -441,100 +466,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pendingPanelCloseWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
-    }
-
-    /// Called when the Go parent needs a chunk of a locally-copied file
-    /// (to serve a remote WebRTC client that is pasting from clipboard).
-    private func handleIncomingFileChunkRequest(_ req: Leviathan_HelperFileChunkRequest) {
-        guard let localURL = pasteboardManager.localFileURLs[req.fileID] else {
-            Log.warning("[FileTransfer] FILE_CHUNK_REQUEST for unknown fileID=\(req.fileID)")
-            sendFileChunkError(transferID: req.transferID, fileID: req.fileID,
-                               offset: req.offset, error: "file not found")
-            return
-        }
-
-        let chunkSize = req.size > 0 ? Int(req.size) : 262_144
-        let offset = req.offset
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            do {
-                let fh = try FileHandle(forReadingFrom: localURL)
-                defer { fh.closeFile() }
-
-                let fileSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path))?[.size] as? UInt64 ?? 0
-
-                // Past EOF (or empty file at offset 0): send a terminal
-                // empty chunk so the client's pipeline can complete its
-                // accounting and tear the transfer down.  The previous
-                // `&& fileSize > 0` guard misrouted 0-byte files into
-                // the seek/read path, where `min(chunkSize, fileSize -
-                // offset)` becomes 0 and an empty read still works, but
-                // it relies on UInt64 underflow not happening (offset 0
-                // - fileSize 0 is fine, larger offsets aren't) — the
-                // explicit branch is safer.
-                if offset >= fileSize {
-                    self.sendFileChunk(
-                        transferID: req.transferID, fileID: req.fileID,
-                        offset: offset, data: Data(), isLast: true)
-                    return
-                }
-
-                try fh.seek(toOffset: offset)
-                // Order the min as `min(UInt64, UInt64)` *before*
-                // narrowing to Int so that an absurdly large `fileSize -
-                // offset` (e.g. on theoretical >Int.max files) can't
-                // trap on the Int() conversion.  In practice APFS caps
-                // at 8 EB which fits in Int.max (9 EB), but the cheaper
-                // form is also the safer one.
-                let remaining = fileSize - offset
-                let toRead = Int(min(UInt64(chunkSize), remaining))
-                let data = fh.readData(ofLength: toRead)
-                let isLast = (offset + UInt64(data.count)) >= fileSize
-
-                self.sendFileChunk(
-                    transferID: req.transferID, fileID: req.fileID,
-                    offset: offset, data: data, isLast: isLast)
-
-                Log.debug("[FileTransfer] Served chunk offset=\(offset) size=\(data.count) isLast=\(isLast)")
-            } catch {
-                self.sendFileChunkError(
-                    transferID: req.transferID, fileID: req.fileID,
-                    offset: offset, error: error.localizedDescription)
-            }
-        }
-    }
-
-    private func sendFileChunk(transferID: String, fileID: String,
-                                offset: UInt64, data: Data, isLast: Bool) {
-        var chunk = Leviathan_HelperFileChunkData()
-        chunk.transferID = transferID
-        chunk.fileID = fileID
-        chunk.offset = offset
-        chunk.data = data
-        chunk.isLast = isLast
-
-        var msg = Leviathan_HelperMessage()
-        msg.type = .fileChunkData
-        msg.payload = .fileChunkData(chunk)
-        msg.timestamp = currentTimestamp()
-        socketServer.send(msg)
-    }
-
-    private func sendFileChunkError(transferID: String, fileID: String,
-                                     offset: UInt64, error: String) {
-        var chunk = Leviathan_HelperFileChunkData()
-        chunk.transferID = transferID
-        chunk.fileID = fileID
-        chunk.offset = offset
-        chunk.error = error
-        chunk.isLast = true
-
-        var msg = Leviathan_HelperMessage()
-        msg.type = .fileChunkData
-        msg.payload = .fileChunkData(chunk)
-        msg.timestamp = currentTimestamp()
-        socketServer.send(msg)
     }
 
     // MARK: - Outgoing Messages

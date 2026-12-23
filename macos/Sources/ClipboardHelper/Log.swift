@@ -17,7 +17,9 @@ enum Log {
     static var writeSink: (Data) -> Void = { Log.defaultWriteSink($0) }
 
     private static func defaultWriteSink(_ data: Data) {
-        FileHandle.standardError.write(data)
+        // `write(_:)` would raise an exception once the parent has closed
+        // its end of the pipe.
+        try? FileHandle.standardError.write(contentsOf: data)
     }
 
     static func info(_ message: String) {
@@ -32,16 +34,25 @@ enum Log {
         log("ERROR", message)
     }
 
-    static func debug(_ message: String) {
+    // The message is built only when it is printed: this runs for every IPC
+    // message and file chunk.
+    static func debug(_ message: @autoclosure () -> String) {
         guard verbose else { return }
-        log("DEBUG", message)
+        log("DEBUG", message())
     }
 
+    // Creating a formatter costs far more than using one. Locked because
+    // ISO8601DateFormatter does not document that it can be shared.
+    private static let formatter = ISO8601DateFormatter()
+    private static let formatterLock = NSLock()
+
     /// Build the textual log line for `message` at `level`, stamped with
-    /// `date`. Pure: no I/O, no clock read, no global state. Layout:
+    /// `date`. Pure: no I/O, no clock read. Layout:
     /// `[<iso8601>] [<level>] <message>\n`.
     static func formatLine(level: String, message: String, date: Date) -> String {
-        let timestamp = ISO8601DateFormatter().string(from: date)
+        formatterLock.lock()
+        let timestamp = formatter.string(from: date)
+        formatterLock.unlock()
         return "[\(timestamp)] [\(level)] \(message)\n"
     }
 

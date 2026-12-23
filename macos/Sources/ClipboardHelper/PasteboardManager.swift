@@ -5,7 +5,7 @@ import CommonCrypto
 /// Manages NSPasteboard interactions: direct set, delayed rendering, and polling.
 /// Must run on the main thread (NSApplication run loop).
 final class PasteboardManager: NSObject {
-    private let pasteboard = NSPasteboard.general
+    private let pasteboard: NSPasteboard
     private var lastChangeCount: Int
     private var pollTimer: DispatchSourceTimer?
     private let pollInterval: TimeInterval
@@ -25,9 +25,14 @@ final class PasteboardManager: NSObject {
     // Pre-rendered .tiff representation, computed on the socket queue when
     // PROVIDE_DATA arrives so that pasteboard.data(forType: .tiff) doesn't
     // spend seconds decoding+re-encoding the image on the main thread.
-    // Set alongside `renderedData`; nil if conversion failed or the
-    // announcement isn't an image.
+    // Set alongside `renderedData` when .tiff was asked for, shortly after
+    // it otherwise; nil if conversion failed or the announcement isn't an
+    // image.
     private var renderedTiff: Data?
+    // The type the outstanding DATA_REQUEST was sent for.
+    private var requestedType: NSPasteboard.PasteboardType?
+    // Replaceable so tests can hold the conversion up.
+    var convertToTIFF: (Data) -> Data? = { NSImage(data: $0)?.tiffRepresentation }
     // True between the moment we send a DATA_REQUEST for the current
     // pending announcement and the moment we receive a matching
     // PROVIDE_DATA (or the announcement is replaced/cleared). When set,
@@ -48,11 +53,11 @@ final class PasteboardManager: NSObject {
     // File transfer coordinator (injected by AppDelegate in client mode)
     var fileTransferCoordinator: FileTransferCoordinator?
 
-    // Local file URLs from the last pasteboard read, keyed by file_id.
-    // Used in server mode so AppDelegate can serve FILE_CHUNK_REQUESTs.
-    private(set) var localFileURLs: [String: URL] = [:]
-
     // Callbacks
+    /// Fired on the main thread with the files of a pasteboard read, keyed
+    /// by file_id, before that read is reported. Used in server mode to
+    /// serve FILE_CHUNK_REQUESTs.
+    var onLocalFilesRead: ((_ urls: [String: URL], _ stamps: [String: FileStamp]) -> Void)?
     var onClipboardChanged: ((Leviathan_ClipboardData) -> Void)?
     var onDataRequest: ((Leviathan_ClipboardDataRequest) -> Void)?
     /// Fired when the user clicks Cancel on the TransferProgressPanel.
@@ -100,6 +105,17 @@ final class PasteboardManager: NSObject {
     /// all report the same failure; they must collapse into ONE
     /// re-publish (and one increment of the counter above).
     private var failedPasteRepublishPending = false
+    /// Queued re-publish after a cancelled paste, main thread only.
+    private var cancelledPasteRepublish: DispatchWorkItem?
+    /// The files of one paste are asked for one by one, and those after the
+    /// cancelled one must still find the paste cancelled. Tests shorten it.
+    var cancelledPasteRepublishDelay: TimeInterval = 1
+    /// Files whose paste failed for want of a parent, to be published again
+    /// when it is back. Main thread only.
+    private var republishOnReconnect: Leviathan_ClipboardAnnouncement?
+    /// `changeCount` of our own publication of files. Unlike
+    /// `lastChangeCount` it does not follow other writers.
+    private var publishedFilesChangeCount: Int?
 
     // Phase 2 (NSFilePromiseProvider dual-publish, see plan-mac-virtual-file-
     // clipboard.md).
@@ -108,13 +124,14 @@ final class PasteboardManager: NSObject {
     //     `writePromiseTo:` to fire — AppKit holds only a weak reference
     //     through the pasteboard, so without us retaining, an active
     //     download could lose its delegate mid-flight when the autorelease
-    //     pool drains.
+    //     pool drains.  Files that are published again keep the set before
+    //     as well, in case Finder still holds one of its promises.
     //   * activeTransferID is the announcement's transfer_id captured at
     //     publish time. cancelTransfer(_:) on FileTransferCoordinator uses
     //     it when a fresh announcement supersedes the current one.
     // Mutated only on the main thread (inside announceDelayedFiles +
     // pasteboardChangedOwner), so no lock is needed.
-    fileprivate var activePromiseProviders: [NSFilePromiseProvider] = []
+    private(set) var activePromiseProviders: [[NSFilePromiseProvider]] = []
     fileprivate var activeTransferID: String?
 
     /// - Parameters:
@@ -122,11 +139,14 @@ final class PasteboardManager: NSObject {
     ///     changes (server mode).
     ///   - fileDownloadTimeout: Wall-clock bound on how long a `.fileURL`
     ///     paste waits for the parent's PROVIDE_DATA before giving up.
+    ///   - pasteboard: Tests pass a private one.
     init(pollInterval: TimeInterval = 0.5,
-         fileDownloadTimeout: TimeInterval = FileDownloadGate.defaultTimeout) {
+         fileDownloadTimeout: TimeInterval = FileDownloadGate.defaultTimeout,
+         pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
         self.pollInterval = pollInterval
         self.fileDownloadGate = FileDownloadGate(timeout: fileDownloadTimeout)
-        self.lastChangeCount = NSPasteboard.general.changeCount
+        self.lastChangeCount = pasteboard.changeCount
         super.init()
     }
 
@@ -245,6 +265,18 @@ final class PasteboardManager: NSObject {
         // `activePromiseProviders` would linger uselessly in memory.
         // announceDelayedFiles re-establishes both fields below if the
         // new type is Files; otherwise they stay cleared.
+        //
+        // The exception is a peer that reconnected and announces the same
+        // files again: downloads in progress resume against the new
+        // session, so they must survive it.
+        if isRepeatOfActiveFiles(announcement) {
+            let downloading = fileTransferCoordinator?
+                .hasActiveDownloads(transferID: announcement.transferID) ?? false
+            if downloading || fileDownloadGate.isWaiting {
+                Log.info("Same files announced again during their transfer; keeping it")
+                return
+            }
+        }
         if let prevTID = activeTransferID {
             fileTransferCoordinator?.cancelTransfer(prevTID)
         }
@@ -297,7 +329,20 @@ final class PasteboardManager: NSObject {
         Log.info("Announced delayed: \(announcement.contentType) hash=\(announcement.contentHash)")
     }
 
-    private func announceDelayedFiles(_ announcement: Leviathan_ClipboardAnnouncement) {
+    private func isRepeatOfActiveFiles(_ announcement: Leviathan_ClipboardAnnouncement) -> Bool {
+        // If someone else wrote to the pasteboard since, our items are gone
+        // and have to be published again.
+        guard activeTransferID != nil, pasteboard.changeCount == publishedFilesChangeCount else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let pending = pendingAnnouncement else { return false }
+        return isSameFilesAnnouncement(pending, announcement)
+    }
+
+    /// `isRepublish`: replace our own items only; if someone else has written
+    /// to the pasteboard by then, leave it alone.
+    private func announceDelayedFiles(_ announcement: Leviathan_ClipboardAnnouncement,
+                                      isRepublish: Bool = false) {
         assert(Thread.isMainThread)
 
         guard !announcement.files.isEmpty else {
@@ -326,6 +371,9 @@ final class PasteboardManager: NSObject {
         stateLock.unlock()
 
         // Reset file download state
+        cancelledPasteRepublish?.cancel()
+        cancelledPasteRepublish = nil
+        republishOnReconnect = nil
         fileDownloadGate.reset()
 
         // Drain any stale semaphore signals from previous operations
@@ -390,6 +438,7 @@ final class PasteboardManager: NSObject {
         let sourceIdentifierData = Data(sourceIdentifier.utf8)
 
         var writings: [NSPasteboardWriting] = []
+        var providers: [NSFilePromiseProvider] = []
         for (i, file) in announcement.files.enumerated() {
             let item = NSPasteboardItem()
             item.setString("\(i)", forType: fileIndexType)
@@ -402,7 +451,7 @@ final class PasteboardManager: NSObject {
 
             let provider = makeFilePromiseProvider(for: file,
                                                    transferID: announcement.transferID)
-            activePromiseProviders.append(provider)
+            providers.append(provider)
             writings.append(provider)
         }
 
@@ -411,9 +460,20 @@ final class PasteboardManager: NSObject {
         // Universal Clipboard / sharingd from synchronously probing
         // our `.fileURL` data provider milliseconds after writeObjects
         // — Apple's documented suppression mechanism (10.13+).
-        pasteboard.prepareForNewContents(with: .currentHostOnly)
-        pasteboard.writeObjects(writings)
-        lastChangeCount = pasteboard.changeCount
+        if isRepublish && !isStillPublished(announcement) {
+            Log.info("Not re-publishing files: the pasteboard was written to meanwhile")
+            return
+        }
+        // The count only moves when the pasteboard changes hands, which
+        // writeObjects does not do. Reading it afterwards could take someone
+        // else's copy for ours.
+        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        if !pasteboard.writeObjects(writings) {
+            Log.warning("Announce files: the pasteboard did not take the items")
+        }
+        lastChangeCount = changeCount
+        publishedFilesChangeCount = changeCount
+        activePromiseProviders = Array((activePromiseProviders + [providers]).suffix(2))
         lastAnnounceTime = Date()
 
         // No eager pre-download.  An earlier version dispatched
@@ -457,31 +517,58 @@ final class PasteboardManager: NSObject {
             Log.warning("Discarding PROVIDE_DATA: hash=\(data.contentHash) does not match pending=\(pendingHash)")
             return
         }
-
-        renderedData = data.data
-        isRequestInFlight = false
-
-        // We're on the socket I/O queue here (background). Pre-render the
-        // .tiff representation now so the main thread doesn't pay the
-        // NSImage decode + tiffRepresentation cost inside the blocking
-        // provideDataForType: callback for apps that prefer .tiff (Preview,
-        // Pages, etc.). For an 8K screenshot this conversion is ~1–3 s on
-        // main thread, which directly translates to paste-target freeze.
-        var tiff: Data? = nil
-        if pending.contentType == .image && !data.data.isEmpty {
-            if let image = NSImage(data: data.data),
-               let tiffRep = image.tiffRepresentation {
-                tiff = tiffRep
-                Log.info("Pre-rendered .tiff representation: \(tiffRep.count) bytes")
-            } else {
-                Log.warning("Failed to pre-render .tiff; will fall back to on-demand conversion")
-            }
-        }
-        renderedTiff = tiff
+        let wantsTiff = requestedType == .tiff
         stateLock.unlock()
 
+        // Pre-render the .tiff representation off the main thread, so that
+        // it doesn't pay the NSImage decode + tiffRepresentation cost inside
+        // the blocking provideDataForType: callback for apps that prefer
+        // .tiff (Preview, Pages, etc.). For an 8K screenshot this conversion
+        // is ~1–3 s, which directly translates to paste-target freeze — so
+        // a paste that asked for .png must not wait for it, and neither may
+        // anyone who needs `stateLock`.
+        let isImage = pending.contentType == .image && !data.data.isEmpty
+        let tiff = isImage && wantsTiff ? renderTiff(data.data) : nil
+
+        guard storeRendered(hash: data.contentHash, {
+            renderedData = data.data
+            renderedTiff = tiff
+            isRequestInFlight = false
+            requestedType = nil
+        }) else {
+            Log.warning("Discarding PROVIDE_DATA: hash=\(data.contentHash) was superseded while it was converted")
+            return
+        }
         renderSemaphore.signal()
         Log.info("Data provided: \(data.data.count) bytes for hash=\(data.contentHash)")
+
+        if isImage && !wantsTiff {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self, let tiff = self.renderTiff(data.data) else { return }
+                self.storeRendered(hash: data.contentHash) { self.renderedTiff = tiff }
+            }
+        }
+    }
+
+    private func renderTiff(_ data: Data) -> Data? {
+        guard let tiff = convertToTIFF(data) else {
+            Log.warning("Failed to pre-render .tiff; will fall back to on-demand conversion")
+            return nil
+        }
+        Log.info("Pre-rendered .tiff representation: \(tiff.count) bytes")
+        return tiff
+    }
+
+    /// Runs `store` under `stateLock` if `hash` is still the pending
+    /// announcement; returns whether it was.
+    @discardableResult
+    private func storeRendered(hash: String, _ store: () -> Void) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let pending = pendingAnnouncement,
+              shouldAcceptProvideData(pending: pending, incomingHash: hash) else { return false }
+        store()
+        return true
     }
 
     // MARK: - Get Current Clipboard
@@ -543,6 +630,7 @@ final class PasteboardManager: NSObject {
         let shouldSendRequest = !isRequestInFlight
         if shouldSendRequest {
             isRequestInFlight = true
+            requestedType = type
         }
         stateLock.unlock()
 
@@ -672,7 +760,7 @@ final class PasteboardManager: NSObject {
             .urlReadingFileURLsOnly: true
         ]) as? [URL], !urls.isEmpty {
             let result = clipboardDataFromFileURLs(urls)
-            localFileURLs = result.fileIDtoURL  // store for FILE_CHUNK_REQUEST serving
+            onLocalFilesRead?(result.fileIDtoURL, result.stamps)
             return result.data
         }
 
@@ -687,11 +775,10 @@ final class PasteboardManager: NSObject {
 
         // Try image (TIFF → convert to PNG)
         if let tiffData = pasteboard.data(forType: .tiff),
-           let image = NSImage(data: tiffData),
-           let pngData = image.pngData() {
+           let png = pngData(fromTIFF: tiffData) {
             data.contentType = .image
-            data.payload = pngData
-            data.contentHash = sha256Hex(pngData)
+            data.payload = png
+            data.contentHash = sha256Hex(png)
             return data
         }
 
@@ -759,24 +846,28 @@ func sha256Hex(_ data: Data) -> String {
 }
 
 /// Build a Files-flavoured `Leviathan_ClipboardData` from a sequence of
-/// local file URLs. Side effect: also returns the `file_id → URL` map
-/// the caller stores on PasteboardManager.localFileURLs so the
-/// FILE_CHUNK_REQUEST path can resolve the upstream-announced id back
-/// to an on-disk path. Pure aside from the FileManager.attributesOfItem
-/// stat call (testable against real temp files).
+/// local file URLs. Side effect: also returns the `file_id → URL` map and
+/// the stamps the announced sizes were taken from, which the
+/// FILE_CHUNK_REQUEST path needs to resolve the upstream-announced id back
+/// to an on-disk path and to notice later edits. Pure aside from the stat
+/// call (testable against real temp files).
 func clipboardDataFromFileURLs(
     _ urls: [URL]
-) -> (data: Leviathan_ClipboardData, fileIDtoURL: [String: URL]) {
+) -> (data: Leviathan_ClipboardData, fileIDtoURL: [String: URL], stamps: [String: FileStamp]) {
     var data = Leviathan_ClipboardData()
     data.contentType = .files
     var fileIDtoURL: [String: URL] = [:]
+    var stamps: [String: FileStamp] = [:]
     for (i, url) in urls.enumerated() {
         var meta = Leviathan_FileMetadata()
         meta.fileID = "\(i)"
         meta.filename = url.lastPathComponent
         meta.relativePath = url.path
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
-            meta.fileSize = (attrs[.size] as? UInt64) ?? 0
+        // Follows symlinks, as reading the file does: announcing the size of
+        // the link itself would cut the contents to a few bytes.
+        if let stamp = FileStamp(path: url.path) {
+            meta.fileSize = stamp.size
+            stamps[meta.fileID] = stamp
         }
         meta.isDirectory = url.hasDirectoryPath
         data.files.append(meta)
@@ -787,7 +878,18 @@ func clipboardDataFromFileURLs(
     // CLIPBOARD_CHANGED frames against our own SET_CLIPBOARD writes.
     let pathString = urls.map { $0.path }.joined(separator: "\n")
     data.contentHash = sha256Hex(Data(pathString.utf8))
-    return (data, fileIDtoURL)
+    return (data, fileIDtoURL, stamps)
+}
+
+/// Whether `b` offers exactly the files `a` does under the same transfer, so
+/// that a download started for `a` can go on with `b`.
+func isSameFilesAnnouncement(
+    _ a: Leviathan_ClipboardAnnouncement, _ b: Leviathan_ClipboardAnnouncement
+) -> Bool {
+    return a.contentType == .files && b.contentType == .files
+        && a.transferID == b.transferID
+        && a.contentHash == b.contentHash
+        && a.files == b.files
 }
 
 /// Decide whether an incoming HelperProvideData belongs to the current
@@ -803,16 +905,10 @@ func shouldAcceptProvideData(
     return pending.contentHash == incomingHash
 }
 
-// MARK: - NSImage Extension
-
-private extension NSImage {
-    func pngData() -> Data? {
-        guard let tiffRep = tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffRep) else {
-            return nil
-        }
-        return bitmap.representation(using: .png, properties: [:])
-    }
+/// PNG version of the first image in `tiff`. Reads the bitmap directly:
+/// going through NSImage would decode and re-encode the TIFF first.
+func pngData(fromTIFF tiff: Data) -> Data? {
+    return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
 }
 
 // MARK: - NSPasteboardItemDataProvider (deferred file rendering)
@@ -957,8 +1053,13 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
             Log.error("File data provider: download failed — \(reason)")
             scheduleFailedPasteRepublish(announcement, reason: reason)
             return
+        case .disconnected:
+            Log.error("File data provider: the parent is not connected")
+            republishWhenConnected(announcement)
+            return
         case .cancelled:
             Log.info("File data provider: download cancelled by user")
+            scheduleCancelledPasteRepublish(announcement)
             return
         case .superseded:
             Log.warning("File data provider: announcement superseded mid-paste")
@@ -989,7 +1090,9 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
     /// Mark the in-flight file download as cancelled.  Wired by
     /// ClipboardHelperApp to the TransferProgressPanel's onCancel
     /// callback.  Both ensureFilesDownloaded spin loops poll the
-    /// gate's cancel flag and exit promptly when it flips.
+    /// gate's cancel flag and exit promptly when it flips.  The render
+    /// semaphore is left alone: with no paste waiting, a signal would be
+    /// taken for the answer to the next one.
     ///
     /// `transferID` is the ID to use for the upstream FILE_TRANSFER_CANCEL
     /// IPC message.  The caller in ClipboardHelperApp prefers the
@@ -1018,10 +1121,11 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
 
         Log.info("cancelFileDownload: marking download cancelled (transfer=\(cancelTransferID))")
         fileDownloadGate.cancel()
-        // Also poke the render semaphore so the primary waiter's
-        // wait(timeout:) returns promptly instead of having to wait
-        // for the next 50 ms tick.
-        renderSemaphore.signal()
+        // The NSFilePromiseProvider path. Upstream reports the cancel as a
+        // failed chunk, which the coordinator would otherwise retry.
+        if let tid = activeTransferID {
+            fileTransferCoordinator?.cancelDownloads(transferID: tid)
+        }
 
         // Notify upstream so shen-mac (and leviathan) can stop the
         // in-flight dcTransfer and reclaim bandwidth.  Without this
@@ -1065,6 +1169,9 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
                 // actual user-paste sites (FilePromiseHandler.writePromiseTo
                 // for the modern path, the `.fileURL` data provider callback
                 // for the legacy path).
+                //
+                // An answer to an earlier, abandoned request is not ours.
+                while self?.renderSemaphore.wait(timeout: .now()) == .success {}
                 var request = Leviathan_ClipboardDataRequest()
                 request.contentHash = announcement.contentHash
                 request.contentType = .files
@@ -1087,6 +1194,13 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
     /// from ClipboardHelperApp on every progress / completion frame.
     func noteFileTransferProgress() {
         fileDownloadGate.noteProgress()
+    }
+
+    /// Without a parent nothing can be downloaded; a paste that waits for it
+    /// ends instead of blocking the pasting application until it times out.
+    func setParentConnected(_ connected: Bool) {
+        fileDownloadGate.setParentConnected(connected)
+        if connected { republishAfterReconnect() }
     }
 
     /// Upper bound on how many times a failed/stalled paste re-publishes
@@ -1113,6 +1227,10 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
             Log.info("Re-publish after failed paste already queued (\(reason)); coalescing")
             return
         }
+        guard fileDownloadGate.isParentConnected else {
+            republishWhenConnected(announcement)
+            return
+        }
         guard failedPasteRepublishCount < Self.maxFailedPasteRepublishes else {
             Log.warning("Not re-publishing files announcement after failed paste (\(reason)): retry cap reached")
             return
@@ -1122,16 +1240,56 @@ extension PasteboardManager: NSPasteboardItemDataProvider {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.failedPasteRepublishPending = false
-            self.stateLock.lock()
-            let stillCurrent = self.pendingAnnouncement?.contentHash == announcement.contentHash
-            self.stateLock.unlock()
-            guard stillCurrent, self.activeTransferID == announcement.transferID else {
+            guard self.isStillPublished(announcement) else {
                 Log.info("Skipping re-publish after failed paste: announcement no longer current")
                 return
             }
             Log.info("Re-publishing files announcement after failed paste (\(reason)) so the next paste retries (attempt \(self.failedPasteRepublishCount)/\(Self.maxFailedPasteRepublishes))")
-            self.announceDelayedFiles(announcement)
+            self.announceDelayedFiles(announcement, isRepublish: true)
         }
+    }
+
+    /// A paste that failed because the parent was gone has used up its
+    /// data-provider calls too, but says nothing about the transfer, so it
+    /// does not count. Until the parent is back, new items would fail alike.
+    private func republishWhenConnected(_ announcement: Leviathan_ClipboardAnnouncement) {
+        republishOnReconnect = announcement
+        guard fileDownloadGate.isParentConnected else { return }
+        // It came back before the paste had ended.
+        DispatchQueue.main.async { [weak self] in self?.republishAfterReconnect() }
+    }
+
+    private func republishAfterReconnect() {
+        guard fileDownloadGate.isParentConnected, let announcement = republishOnReconnect else { return }
+        republishOnReconnect = nil
+        guard isStillPublished(announcement) else { return }
+        Log.info("Re-publishing files announcement: the parent is connected again")
+        announceDelayedFiles(announcement, isRepublish: true)
+    }
+
+    /// A cancelled paste has used up its data-provider calls as well, and the
+    /// gate stays cancelled until the files are published again. The user may
+    /// cancel as often as they like, so this does not count as a failure.
+    private func scheduleCancelledPasteRepublish(_ announcement: Leviathan_ClipboardAnnouncement) {
+        cancelledPasteRepublish?.cancel()
+        let republish = DispatchWorkItem { [weak self] in
+            guard let self, self.isStillPublished(announcement) else { return }
+            Log.info("Re-publishing files announcement after a cancelled paste")
+            self.announceDelayedFiles(announcement, isRepublish: true)
+        }
+        cancelledPasteRepublish = republish
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + cancelledPasteRepublishDelay, execute: republish)
+    }
+
+    /// Whether our items for `announcement` are still on the pasteboard.
+    /// Publishing them again would otherwise replace someone else's copy.
+    private func isStillPublished(_ announcement: Leviathan_ClipboardAnnouncement) -> Bool {
+        stateLock.lock()
+        let isPending = pendingAnnouncement?.contentHash == announcement.contentHash
+        stateLock.unlock()
+        return isPending && activeTransferID == announcement.transferID
+            && pasteboard.changeCount == publishedFilesChangeCount
     }
 
     /// Drain AppKit events + DispatchQueue.main blocks for ~50 ms when on

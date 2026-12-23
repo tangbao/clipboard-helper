@@ -2,9 +2,8 @@ import XCTest
 @testable import ClipboardHelper
 
 /// Pure-logic tests for the file-scope helpers extracted out of
-/// PasteboardManager. The NSPasteboard read/write itself is not
-/// covered — those paths need a real graphical session and stay
-/// manual-smoke.
+/// PasteboardManager. See PasteboardManagerTests for the parts that need an
+/// NSPasteboard.
 final class PasteboardManagerUnitTests: XCTestCase {
 
     // MARK: - sha256Hex
@@ -122,6 +121,31 @@ final class PasteboardManagerUnitTests: XCTestCase {
         let forward = clipboardDataFromFileURLs([a, b])
         let reverse = clipboardDataFromFileURLs([b, a])
         XCTAssertNotEqual(forward.data.contentHash, reverse.data.contentHash)
+    }
+
+    // MARK: - isSameFilesAnnouncement
+
+    func testSameFilesAnnouncement() {
+        let files = [TestHelpers.makeFileMetadata(id: "0", name: "a", size: 1),
+                     TestHelpers.makeFileMetadata(id: "1", name: "b", size: 2)]
+        let original = TestHelpers.makeAnnouncement(transferID: "t", contentHash: "h", files: files)
+        XCTAssertTrue(isSameFilesAnnouncement(original, original))
+
+        var otherTransfer = original
+        otherTransfer.transferID = "u"
+        XCTAssertFalse(isSameFilesAnnouncement(original, otherTransfer))
+
+        var otherSize = original
+        otherSize.files[1].fileSize = 3
+        XCTAssertFalse(isSameFilesAnnouncement(original, otherSize))
+
+        var fewer = original
+        fewer.files.removeLast()
+        XCTAssertFalse(isSameFilesAnnouncement(original, fewer))
+
+        var text = original
+        text.contentType = .text
+        XCTAssertFalse(isSameFilesAnnouncement(text, text))
     }
 
     // MARK: - shouldAcceptProvideData
