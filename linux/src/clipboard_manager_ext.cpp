@@ -75,6 +75,7 @@
 
 #include "image_encode.h"
 #include "log.h"
+#include "provide_wait.h"
 #include "uri_list_format.h"
 #include "wayland_display.h"
 #include "webp_decode.h"
@@ -128,6 +129,9 @@ const char* const kFilesMimeTypes[] = {
 constexpr const char kUriListMime[] = "text/uri-list";
 
 constexpr std::chrono::seconds kProvideDataWait{10};
+// The parent downloads the files before it answers. Waiting is cheap here:
+// it happens on a worker thread and the paster can give up at any time.
+constexpr std::chrono::seconds kProvideFilesWait{300};
 
 // How long a selection source may go without writing anything to our
 // receive pipes before we give up on it, so a wedged source can't pin a
@@ -159,10 +163,8 @@ std::vector<std::uint8_t> ConvertImageForMime(
                     "dropping image clipboard");
         return {};
     }
-    // .copy() so `img` owns its pixels — `dec` is freed at function exit.
-    const QImage img = QImage(dec.rgba.data(), dec.width, dec.height,
-                              QImage::Format_RGBA8888)
-                           .copy();
+    // A view of `dec`, which outlives it.
+    const QImage img(dec.rgba.data(), dec.width, dec.height, QImage::Format_RGBA8888);
 
     QByteArray out;
     QBuffer buf(&out);
@@ -231,7 +233,7 @@ void DrainPipes(PipeSink* sinks, std::size_t count, std::size_t cap) {
     for (std::size_t i = 0; i < count; ++i) {
         if (sinks[i].fd >= 0) open.push_back(i);
     }
-    std::uint8_t buf[4096];
+    std::uint8_t buf[65536];  // a full default-size pipe per read
     while (!open.empty()) {
         std::vector<pollfd> pfds;
         for (const std::size_t i : open) pfds.push_back(pollfd{sinks[i].fd, POLLIN, 0});
@@ -286,6 +288,7 @@ struct ExtState {
     ContentKind                                      content_kind{ContentKind::Text};
     std::optional<std::vector<std::uint8_t>>         pending_data;
     std::string                                      pending_data_hash;
+    DataRequests                                     requests;
     std::optional<std::string>                       cached_clipboard_text;
     std::function<void(const std::string&)>          on_changed;
     std::function<void(const std::vector<std::string>&)> on_files_changed;
@@ -298,55 +301,47 @@ struct ExtState {
 // pass-through, image WebP → PNG/BMP via QImage). Always closes fd.
 // Captures only the shared state, no manager pointer.
 void WaitAndWriteOnWorker(std::shared_ptr<ExtState> state,
-                          int fd, std::string hash, std::string mime) {
-    enum class Outcome { Stopping, Stale, Timeout, Wrote };
-    Outcome outcome = Outcome::Timeout;
+                          int fd, std::string hash, std::string mime,
+                          std::uint64_t ticket, std::chrono::seconds wait) {
+    ProvideOutcome            outcome = ProvideOutcome::Timeout;
     std::vector<std::uint8_t> bytes;
     ContentKind               kind = ContentKind::Text;
     {
         std::unique_lock<std::mutex> lock(state->mu);
-        const bool got_signal = state->cv.wait_for(lock, kProvideDataWait, [&] {
-            return state->stop.load(std::memory_order_acquire)
-                || (state->pending_data && state->pending_data_hash == hash);
-        });
-
-        if (state->stop.load(std::memory_order_acquire)) {
-            outcome = Outcome::Stopping;
-        } else if (got_signal && state->pending_data
-                   && state->pending_data_hash == hash) {
+        outcome = WaitForProvidedData(*state, lock, hash, ticket, wait);
+        if (outcome == ProvideOutcome::Data) {
             bytes = *state->pending_data;
             kind  = state->content_kind;
-            outcome = Outcome::Wrote;
-        } else if (got_signal) {
-            // notify_all fired (e.g. a new announcement replaced our hash)
-            // but the pending data doesn't match — distinct from a real
-            // 10s timeout (which logs as Timeout below).
-            outcome = Outcome::Stale;
-        } else {
-            outcome = Outcome::Timeout;
         }
     }
 
     switch (outcome) {
-        case Outcome::Stopping:
+        case ProvideOutcome::Stopping:
             // Manager shutting down; quietly close.
             break;
-        case Outcome::Stale: {
+        case ProvideOutcome::Failed: {
+            std::ostringstream m;
+            m << "[ext] parent has no data for hash=" << ShortHash(hash)
+              << "; closing fd empty";
+            LH_LOG_WARN(m.str());
+            break;
+        }
+        case ProvideOutcome::Stale: {
             std::ostringstream m;
             m << "[ext] send for hash=" << ShortHash(hash)
               << " obsoleted by a newer announcement; closing fd empty";
             LH_LOG_INFO(m.str());
             break;
         }
-        case Outcome::Timeout: {
+        case ProvideOutcome::Timeout: {
             std::ostringstream m;
             m << "[ext] PROVIDE_DATA timed out after "
-              << kProvideDataWait.count() << "s for hash="
+              << wait.count() << "s for hash="
               << ShortHash(hash) << "; closing fd empty";
             LH_LOG_WARN(m.str());
             break;
         }
-        case Outcome::Wrote: {
+        case ProvideOutcome::Data: {
             if (kind == ContentKind::Image) {
                 const auto converted = ConvertImageForMime(bytes, mime.c_str());
                 if (!converted.empty()) {
@@ -602,21 +597,32 @@ public:
                      const std::vector<std::uint8_t>& data) override {
         {
             std::lock_guard<std::mutex> g(state_->mu);
-            if (state_->current_hash != content_hash) {
+            if (!AcceptProvidedData(*state_, content_hash, data)) {
                 std::ostringstream m;
                 m << "[ext] ProvideData hash mismatch (pending="
                   << ShortHash(state_->current_hash) << " received="
                   << ShortHash(content_hash) << "); discarding "
                   << data.size() << " bytes";
                 LH_LOG_WARN(m.str());
-                // Still notify so any waiter sees the mismatch (it'll
-                // exit via the Stale path) instead of waiting the full
-                // kProvideDataWait.
-                state_->cv.notify_all();
-                return;
             }
-            state_->pending_data      = data;
-            state_->pending_data_hash = content_hash;
+        }
+        // Also after a mismatch: it can settle which request an earlier
+        // failure belonged to.
+        state_->cv.notify_all();
+    }
+
+    void ProvideError() override {
+        {
+            std::lock_guard<std::mutex> g(state_->mu);
+            state_->requests.AnsweredWithError();
+        }
+        state_->cv.notify_all();
+    }
+
+    void CancelPendingRenders() override {
+        {
+            std::lock_guard<std::mutex> g(state_->mu);
+            state_->stop.store(true, std::memory_order_release);
         }
         state_->cv.notify_all();
     }
@@ -777,16 +783,20 @@ private:
         }
 
         std::function<void(const std::string&)> req_cb;
+        std::uint64_t                           ticket = 0;
         {
             std::lock_guard<std::mutex> g(state_->mu);
             req_cb = state_->on_request;
+            if (req_cb) ticket = state_->requests.Sent(hash);
         }
         if (req_cb) req_cb(hash);
 
         // Worker captures the shared_ptr, NOT raw `this`; safe to
         // outlive the manager. Worker also receives the MIME so it
         // knows how to convert image payloads after they arrive.
-        std::thread(WaitAndWriteOnWorker, state_, fd, hash, mime_str).detach();
+        std::thread(WaitAndWriteOnWorker, state_, fd, hash, mime_str, ticket,
+                    kind == ContentKind::Files ? kProvideFilesWait : kProvideDataWait)
+            .detach();
     }
 
     void OnSourceCancelled() {

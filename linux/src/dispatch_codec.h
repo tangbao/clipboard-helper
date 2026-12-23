@@ -97,6 +97,17 @@ std::vector<std::uint8_t> EncodeFileChunkData(std::string_view    transfer_id,
                                               std::string_view    error_msg,
                                               ClockFn             clock = &NowUnixMillis);
 
+// EncodeFileChunkData for a caller that reads the file straight into the
+// frame: returns the complete success frame with `data_len` zero bytes at
+// `data_pos`, which the caller must overwrite.
+std::vector<std::uint8_t> EncodeFileChunkFrame(std::string_view transfer_id,
+                                               std::string_view file_id,
+                                               std::uint64_t    offset,
+                                               std::size_t      data_len,
+                                               bool             is_last,
+                                               std::size_t&     data_pos,
+                                               ClockFn          clock = &NowUnixMillis);
+
 // ─── Parsed structs ─────────────────────────────────────────────────────
 //
 // Each Parse* function fills its corresponding Parsed* POD. Pointer

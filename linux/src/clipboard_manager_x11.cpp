@@ -51,6 +51,7 @@
 #include "echo_suppressor.h"
 #include "image_encode.h"
 #include "log.h"
+#include "provide_wait.h"
 #include "uri_list_format.h"
 #include "webp_decode.h"
 
@@ -58,6 +59,9 @@ namespace leviathan::clipboard_helper {
 
 namespace {
 
+// Also for files, although the parent may still be downloading them by then:
+// this wait blocks the Qt main thread, and with it the reporting of local
+// copies. The data is kept when it arrives late, so the next paste gets it.
 constexpr std::chrono::seconds kProvideDataWait{10};
 
 std::string ShortHash(const std::string& h) {
@@ -92,6 +96,8 @@ struct DelayedState {
     ContentKind                                      content_kind{ContentKind::Text};
     std::optional<std::vector<std::uint8_t>>         pending_data;
     std::string                                      pending_data_hash;
+    DataRequests                                     requests;
+    RecentFailure                                    recent_failure;
     std::optional<std::string>                       cached_clipboard_text;
     std::function<void(const std::string&)>          on_changed;
     std::function<void(const std::vector<std::string>&)> on_files_changed;
@@ -195,31 +201,34 @@ private:
                 out = *state_->pending_data;
                 return true;
             }
+            if (state_->recent_failure.Covers(hash_)) return false;
         }
         // Eager prefetch missed — fire DATA_REQUEST and wait. Blocks
         // the main thread; that's OK because the only thing that
         // unblocks us (ProvideData from the worker thread) doesn't
         // depend on the main thread.
         std::function<void(const std::string&)> req_cb;
+        std::uint64_t                           ticket = 0;
         {
             std::lock_guard<std::mutex> g(state_->mu);
             req_cb = state_->on_request;
+            if (req_cb) ticket = state_->requests.Sent(hash_);
         }
         if (req_cb) req_cb(hash_);
 
         std::unique_lock<std::mutex> lock(state_->mu);
-        const bool got = state_->cv.wait_for(lock, kProvideDataWait, [&] {
-            return state_->stop.load(std::memory_order_acquire)
-                || (state_->pending_data
-                    && state_->pending_data_hash == hash_);
-        });
-        if (state_->stop.load(std::memory_order_acquire)
-            || !got
-            || !state_->pending_data
-            || state_->pending_data_hash != hash_) {
+        const auto outcome =
+            WaitForProvidedData(*state_, lock, hash_, ticket, kProvideDataWait);
+        if (outcome != ProvideOutcome::Data) {
+            if (outcome == ProvideOutcome::Failed || outcome == ProvideOutcome::Timeout) {
+                state_->recent_failure.Note(hash_);
+            }
             std::ostringstream m;
-            m << "[x11] retrieveData timed out (hash=" << ShortHash(hash_)
-              << "); returning empty";
+            m << "[x11] retrieveData "
+              << (outcome == ProvideOutcome::Timeout  ? "timed out"
+                  : outcome == ProvideOutcome::Failed ? "failed: parent has no data"
+                                                      : "cancelled")
+              << " (hash=" << ShortHash(hash_) << "); returning empty";
             LH_LOG_WARN(m.str());
             return false;
         }
@@ -439,6 +448,7 @@ public:
             state_->content_kind = kind;
             state_->pending_data.reset();
             state_->pending_data_hash.clear();
+            state_->recent_failure.Clear();
         }
         state_->cv.notify_all();  // wake any old retrieveData waiters
 
@@ -466,17 +476,32 @@ public:
                      const std::vector<std::uint8_t>& data) override {
         {
             std::lock_guard<std::mutex> g(state_->mu);
-            if (state_->current_hash != content_hash) {
+            if (!AcceptProvidedData(*state_, content_hash, data)) {
                 std::ostringstream m;
                 m << "[x11] ProvideData hash mismatch (pending="
                   << ShortHash(state_->current_hash) << " received="
                   << ShortHash(content_hash) << "); discarding "
                   << data.size() << " bytes";
                 LH_LOG_WARN(m.str());
-                return;
             }
-            state_->pending_data = data;
-            state_->pending_data_hash = content_hash;
+        }
+        // Also after a mismatch: it can settle which request an earlier
+        // failure belonged to.
+        state_->cv.notify_all();
+    }
+
+    void ProvideError() override {
+        {
+            std::lock_guard<std::mutex> g(state_->mu);
+            state_->requests.AnsweredWithError();
+        }
+        state_->cv.notify_all();
+    }
+
+    void CancelPendingRenders() override {
+        {
+            std::lock_guard<std::mutex> g(state_->mu);
+            state_->stop.store(true, std::memory_order_release);
         }
         state_->cv.notify_all();
     }

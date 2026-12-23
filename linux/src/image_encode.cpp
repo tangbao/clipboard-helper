@@ -72,15 +72,15 @@ std::optional<std::vector<std::uint8_t>> ToPng(const std::uint8_t* data,
         // Labelled PNG but not PNG: let QImage sniff it below.
     }
 
-    QImage image;
+    webp_decode::DecodedImage webp;  // owns the pixels `image` views for WebP
+    QImage                    image;
     if (mime == "image/webp") {
-        const auto dec = webp_decode::DecodeWebP(data, len);
-        if (!dec.ok()) {
+        webp = webp_decode::DecodeWebP(data, len);
+        if (!webp.ok()) {
             LH_LOG_WARN("[image] local image/webp did not decode (libwebp)");
             return std::nullopt;
         }
-        // .copy() so the QImage owns its pixels; `dec` goes away here.
-        image = QImage(dec.rgba.data(), dec.width, dec.height, QImage::Format_RGBA8888).copy();
+        image = QImage(webp.rgba.data(), webp.width, webp.height, QImage::Format_RGBA8888);
     } else {
         const QByteArray raw = QByteArray::fromRawData(reinterpret_cast<const char*>(data),
                                                        static_cast<qsizetype>(len));

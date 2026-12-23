@@ -12,11 +12,14 @@
 
 #include "clipboard_manager.h"
 
+#include <QByteArray>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QMimeData>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -246,6 +249,83 @@ TEST(X11Echo, SetAfterAnnouncementStaysSilentThenExternalReports) {
     EXPECT_TRUE(rig.Quiet());
     guitest::ExternalSetText("eager after announce");
     EXPECT_EQ(rig.texts.size(), static_cast<std::size_t>(1));
+}
+
+// ─── Pasting while the parent has no data ────────────────────────────────
+
+namespace {
+
+QByteArray PasteUriList() {
+    const QMimeData* m = QGuiApplication::clipboard()->mimeData(QClipboard::Clipboard);
+    return m != nullptr ? m->data(QStringLiteral("text/uri-list")) : QByteArray();
+}
+
+// Pastes while `event` happens on another thread, as the socket thread does
+// it. True when the paste ended empty well before the 10 s wait is over.
+bool PasteEndsEarlyOn(X11Rig& rig, const std::function<void()>& event) {
+    rig.mgr->SetOnDataRequest([&rig](const std::string& h) { rig.requests.push_back(h); });
+    std::thread other([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        event();
+    });
+    const auto t0    = std::chrono::steady_clock::now();
+    const bool empty = PasteUriList().isEmpty();
+    const auto took  = std::chrono::steady_clock::now() - t0;
+    other.join();
+    return empty && rig.requests.size() == 1 && took < std::chrono::seconds(5);
+}
+
+}  // namespace
+
+TEST(X11Paste, EmptyAnswerIsNotRememberedForTheNextPaste) {
+    X11Rig rig;  // answers every request with nothing
+    ASSERT_TRUE(rig.ok());
+    rig.mgr->AnnounceDelayedFiles("h");
+    EXPECT_TRUE(PasteUriList().isEmpty());
+    ASSERT_EQ(rig.requests.size(), static_cast<std::size_t>(1));
+    // Other targets of the same paste don't ask, and block, again.
+    EXPECT_TRUE(PasteUriList().isEmpty());
+    ASSERT_EQ(rig.requests.size(), static_cast<std::size_t>(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+
+    rig.mgr->SetOnDataRequest([&rig](const std::string& hash) {
+        rig.requests.push_back(hash);
+        const std::string paths = "/tmp/a";
+        rig.mgr->ProvideData(hash, std::vector<std::uint8_t>(paths.begin(), paths.end()));
+    });
+    EXPECT_EQ(PasteUriList().toStdString(), std::string("file:///tmp/a\r\n"));
+    EXPECT_EQ(rig.requests.size(), static_cast<std::size_t>(2));
+}
+
+TEST(X11Paste, NewAnnouncementEndsAWaitingPaste) {
+    X11Rig rig;
+    ASSERT_TRUE(rig.ok());
+    rig.mgr->AnnounceDelayedFiles("old");
+    EXPECT_TRUE(PasteEndsEarlyOn(rig, [&] { rig.mgr->AnnounceDelayedFiles("new"); }));
+}
+
+TEST(X11Paste, ErrorFromTheParentEndsAWaitingPaste) {
+    X11Rig rig;
+    ASSERT_TRUE(rig.ok());
+    rig.mgr->AnnounceDelayedFiles("h");
+    EXPECT_TRUE(PasteEndsEarlyOn(rig, [&] { rig.mgr->ProvideError(); }));
+}
+
+TEST(X11Paste, NewAnnouncementForgetsTheFailure) {
+    X11Rig rig;  // answers every request with nothing
+    ASSERT_TRUE(rig.ok());
+    rig.mgr->AnnounceDelayedFiles("h");
+    EXPECT_TRUE(PasteUriList().isEmpty());
+    rig.mgr->AnnounceDelayedFiles("h");
+    EXPECT_TRUE(PasteUriList().isEmpty());
+    EXPECT_EQ(rig.requests.size(), static_cast<std::size_t>(2));
+}
+
+TEST(X11Paste, LosingTheParentEndsAWaitingPaste) {
+    X11Rig rig;
+    ASSERT_TRUE(rig.ok());
+    rig.mgr->AnnounceDelayedFiles("h");
+    EXPECT_TRUE(PasteEndsEarlyOn(rig, [&] { rig.mgr->CancelPendingRenders(); }));
 }
 
 // ─── Issue #13: local file copies are FILES ──────────────────────────────

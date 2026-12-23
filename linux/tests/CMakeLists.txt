@@ -15,6 +15,7 @@ add_executable(clipboard_helper_tests
     dispatch_codec_test.cpp
     dispatch_test.cpp
     socket_server_test.cpp
+    provide_wait_test.cpp
     parent_watchdog_test.cpp
     uri_list_format_test.cpp
     webp_decode_test.cpp

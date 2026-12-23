@@ -58,6 +58,9 @@ public:
         announce_files_called = true;
         announce_files_hash = content_hash;
     }
+    void ProvideError() override { ++provide_errors; }
+    int provide_errors = 0;
+
     void ProvideData(const std::string&               content_hash,
                      const std::vector<std::uint8_t>& data) override {
         provide_called = true;
@@ -384,6 +387,15 @@ TEST(Dispatcher, MalformedEnvelopeReturnsError) {
 
     EXPECT_EQ(static_cast<int>(ReplyType(reply)),
               static_cast<int>(proto::HelperMessageType::Error));
+}
+
+// leviathan's answer to a DATA_REQUEST it cannot serve.
+TEST(Dispatcher, ErrorIsForwardedAndNotAnswered) {
+    MockClipboardManager mock;
+    ch::Dispatcher d(&mock, nullptr, [] {});
+    const auto reply = d.Handle(BuildEnvelope(proto::HelperMessageType::Error, 0, nullptr));
+    EXPECT_EQ(mock.provide_errors, 1);
+    EXPECT_TRUE(reply.empty());
 }
 
 TEST(Dispatcher, UnknownMessageTypeReturnsError) {

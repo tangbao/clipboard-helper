@@ -39,54 +39,70 @@ std::vector<std::uint8_t> EncodeError(std::string_view message, ClockFn clock) {
     return w.take();
 }
 
-// Build an inner ClipboardData (text variant) sub-message.
-static std::vector<std::uint8_t> EncodeClipboardDataInnerText(std::string_view utf8_payload,
-                                                              std::string_view content_hash) {
-    Writer w;
-    w.WriteEnumField(proto::kCDFieldContentType,
-                     static_cast<std::int32_t>(ClipboardContentType::Text));
-    if (!utf8_payload.empty()) {
-        w.WriteBytesField(proto::kCDFieldPayload,
-                          reinterpret_cast<const std::uint8_t*>(utf8_payload.data()),
-                          utf8_payload.size());
+// Room for the tags, lengths and scalar fields around a payload.
+constexpr std::size_t kEnvelopeOverhead = 64;
+
+// HelperMessage whose only sub-message is head + `data_len` payload bytes +
+// tail. Composed in one buffer so a large payload is copied exactly once.
+// With a null `data` the payload is left as zeros; `data_pos` (optional)
+// receives its position.
+static std::vector<std::uint8_t> EncodeEnvelope(HelperMessageType   type,
+                                                std::uint32_t       sub_field,
+                                                const Writer&       head,
+                                                const std::uint8_t* data,
+                                                std::size_t         data_len,
+                                                const Writer&       tail,
+                                                ClockFn             clock,
+                                                std::size_t*        data_pos = nullptr) {
+    const std::size_t sub_len = head.bytes().size() + data_len + tail.bytes().size();
+    Writer            w;
+    w.Reserve(sub_len + kEnvelopeOverhead);
+    w.WriteEnumField(proto::kFieldType, static_cast<std::int32_t>(type));
+    w.WriteTag(sub_field, WireType::LengthDelim);
+    w.WriteVarint(sub_len);
+    w.WriteRaw(head.bytes().data(), head.bytes().size());
+    if (data_pos != nullptr) *data_pos = w.bytes().size();
+    if (data != nullptr) {
+        w.WriteRaw(data, data_len);
+    } else {
+        w.WriteZeros(data_len);
     }
-    if (!content_hash.empty()) {
-        w.WriteStringField(proto::kCDFieldContentHash, content_hash);
-    }
+    w.WriteRaw(tail.bytes().data(), tail.bytes().size());
+    w.WriteUint64Field(proto::kFieldTimestamp, clock());
     return w.take();
+}
+
+// CLIPBOARD_CHANGED with an in-memory payload (text or image).
+static std::vector<std::uint8_t> EncodeClipboardChangedPayload(ClipboardContentType content_type,
+                                                               const std::uint8_t*  payload,
+                                                               std::size_t          len,
+                                                               std::string_view     content_hash,
+                                                               ClockFn              clock) {
+    Writer head;
+    head.WriteEnumField(proto::kCDFieldContentType, static_cast<std::int32_t>(content_type));
+    if (len > 0) {
+        head.WriteTag(proto::kCDFieldPayload, WireType::LengthDelim);
+        head.WriteVarint(len);
+    }
+    Writer tail;
+    tail.WriteStringField(proto::kCDFieldContentHash, content_hash);
+    return EncodeEnvelope(HelperMessageType::ClipboardChanged, proto::kFieldClipboardData,
+                          head, payload, len, tail, clock);
 }
 
 std::vector<std::uint8_t> EncodeClipboardChangedText(std::string_view utf8_payload,
                                                      std::string_view content_hash,
                                                      ClockFn          clock) {
-    auto   inner = EncodeClipboardDataInnerText(utf8_payload, content_hash);
-    Writer w;
-    w.WriteEnumField(proto::kFieldType,
-                     static_cast<std::int32_t>(HelperMessageType::ClipboardChanged));
-    w.WriteSubMessageField(proto::kFieldClipboardData, inner);
-    w.WriteUint64Field(proto::kFieldTimestamp, clock());
-    return w.take();
+    return EncodeClipboardChangedPayload(
+        ClipboardContentType::Text, reinterpret_cast<const std::uint8_t*>(utf8_payload.data()),
+        utf8_payload.size(), content_hash, clock);
 }
 
 std::vector<std::uint8_t> EncodeClipboardChangedImage(const std::vector<std::uint8_t>& png,
                                                       std::string_view content_hash,
                                                       ClockFn          clock) {
-    Writer inner;
-    inner.WriteEnumField(proto::kCDFieldContentType,
-                         static_cast<std::int32_t>(ClipboardContentType::Image));
-    if (!png.empty()) {
-        inner.WriteBytesField(proto::kCDFieldPayload, png.data(), png.size());
-    }
-    if (!content_hash.empty()) {
-        inner.WriteStringField(proto::kCDFieldContentHash, content_hash);
-    }
-
-    Writer w;
-    w.WriteEnumField(proto::kFieldType,
-                     static_cast<std::int32_t>(HelperMessageType::ClipboardChanged));
-    w.WriteSubMessageField(proto::kFieldClipboardData, inner.take());
-    w.WriteUint64Field(proto::kFieldTimestamp, clock());
-    return w.take();
+    return EncodeClipboardChangedPayload(ClipboardContentType::Image, png.data(), png.size(),
+                                         content_hash, clock);
 }
 
 std::vector<std::uint8_t> EncodeDataRequest(std::string_view             content_hash,
@@ -129,13 +145,32 @@ std::vector<std::uint8_t> EncodeClipboardChangedFiles(const std::vector<LocalFil
     for (const auto& f : files) {
         inner.WriteSubMessageField(proto::kCDFieldFiles, EncodeLocalFileMetadata(f));
     }
+    return EncodeEnvelope(HelperMessageType::ClipboardChanged, proto::kFieldClipboardData,
+                          inner, nullptr, 0, Writer{}, clock);
+}
 
-    Writer w;
-    w.WriteEnumField(proto::kFieldType,
-                     static_cast<std::int32_t>(HelperMessageType::ClipboardChanged));
-    w.WriteSubMessageField(proto::kFieldClipboardData, inner.take());
-    w.WriteUint64Field(proto::kFieldTimestamp, clock());
-    return w.take();
+static std::vector<std::uint8_t> EncodeFileChunk(std::string_view    transfer_id,
+                                                 std::string_view    file_id,
+                                                 std::uint64_t       offset,
+                                                 const std::uint8_t* data,
+                                                 std::size_t         data_len,
+                                                 bool                is_last,
+                                                 std::string_view    error_msg,
+                                                 ClockFn             clock,
+                                                 std::size_t*        data_pos) {
+    Writer head;
+    head.WriteStringField(proto::kFCDataFieldTransferId, transfer_id);
+    head.WriteStringField(proto::kFCDataFieldFileId, file_id);
+    head.WriteUint64Field(proto::kFCDataFieldOffset, offset);
+    if (data_len > 0) {
+        head.WriteTag(proto::kFCDataFieldData, WireType::LengthDelim);
+        head.WriteVarint(data_len);
+    }
+    Writer tail;
+    tail.WriteBoolField(proto::kFCDataFieldIsLast, is_last);
+    tail.WriteStringField(proto::kFCDataFieldError, error_msg);
+    return EncodeEnvelope(HelperMessageType::FileChunkData, proto::kFieldFileChunkData,
+                          head, data, data_len, tail, clock, data_pos);
 }
 
 std::vector<std::uint8_t> EncodeFileChunkData(std::string_view    transfer_id,
@@ -146,22 +181,20 @@ std::vector<std::uint8_t> EncodeFileChunkData(std::string_view    transfer_id,
                                               bool                is_last,
                                               std::string_view    error_msg,
                                               ClockFn             clock) {
-    Writer inner;
-    inner.WriteStringField(proto::kFCDataFieldTransferId, transfer_id);
-    inner.WriteStringField(proto::kFCDataFieldFileId, file_id);
-    inner.WriteUint64Field(proto::kFCDataFieldOffset, offset);
-    if (data != nullptr) {
-        inner.WriteBytesField(proto::kFCDataFieldData, data, data_len);
-    }
-    inner.WriteBoolField(proto::kFCDataFieldIsLast, is_last);
-    inner.WriteStringField(proto::kFCDataFieldError, error_msg);
+    if (data == nullptr) data_len = 0;
+    return EncodeFileChunk(transfer_id, file_id, offset, data, data_len, is_last, error_msg,
+                           clock, nullptr);
+}
 
-    Writer w;
-    w.WriteEnumField(proto::kFieldType,
-                     static_cast<std::int32_t>(HelperMessageType::FileChunkData));
-    w.WriteSubMessageField(proto::kFieldFileChunkData, inner.take());
-    w.WriteUint64Field(proto::kFieldTimestamp, clock());
-    return w.take();
+std::vector<std::uint8_t> EncodeFileChunkFrame(std::string_view transfer_id,
+                                               std::string_view file_id,
+                                               std::uint64_t    offset,
+                                               std::size_t      data_len,
+                                               bool             is_last,
+                                               std::size_t&     data_pos,
+                                               ClockFn          clock) {
+    return EncodeFileChunk(transfer_id, file_id, offset, nullptr, data_len, is_last,
+                           /*error_msg=*/"", clock, &data_pos);
 }
 
 // ─── Decoders ────────────────────────────────────────────────────────────
