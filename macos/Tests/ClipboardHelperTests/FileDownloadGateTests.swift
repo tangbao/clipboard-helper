@@ -583,30 +583,109 @@ final class FileDownloadGateTests: XCTestCase {
         XCTAssertFalse(gate.isCancelled)
         XCTAssertEqual(gate.currentGeneration, 0)
 
-        gate.cancel()
+        let semaphore = DispatchSemaphore(value: 0)
+        let outcome = gate.ensureDownloaded(
+            semaphore: semaphore, sendRequest: { gate.cancel() }, isStillCurrent: { true },
+            renderedPayload: { nil }, idle: {})
+        XCTAssertEqual(outcome, .cancelled)
         XCTAssertTrue(gate.isCancelled)
-        XCTAssertEqual(gate.currentGeneration, 0, "cancel() must not advance generation")
+        XCTAssertEqual(gate.currentGeneration, 1, "cancel() must not advance generation")
 
         gate.reset()
         XCTAssertFalse(gate.isCancelled)
         XCTAssertFalse(gate.hasTriggered)
         XCTAssertNil(gate.cachedPaths)
-        XCTAssertEqual(gate.currentGeneration, 1)
+        XCTAssertEqual(gate.currentGeneration, 2)
     }
 
-    func testCancelBeforeEnsureDownloadedReturnsCancelledWithZeroIdle() {
+    func testCancelWithNobodyWaitingDoesNotFailTheNextPaste() {
+        // The Cancel button also serves downloads that do not use the gate.
         let gate = FileDownloadGate(timeout: 2.0, pollInterval: 0.05)
+        gate.cancel()
+        XCTAssertFalse(gate.isCancelled)
+
+        let semaphore = DispatchSemaphore(value: 0)
+        semaphore.signal()
+        let probe = GateProbe(pollInterval: 0.05)
+        XCTAssertEqual(invokeEnsure(gate, semaphore: semaphore, probe: probe),
+                       .completed(GateProbe.defaultPaths))
+        XCTAssertEqual(probe.sendCount, 1)
+        gate.cancel()
+        XCTAssertEqual(invokeEnsure(gate, semaphore: semaphore, probe: probe),
+                       .completed(GateProbe.defaultPaths), "a finished paste stays finished")
+    }
+
+    // MARK: - Parent disconnected
+
+    func testDisconnectEndsAWaitPromptlyEvenIfTheParentIsBackAtOnce() {
+        let gate = FileDownloadGate(timeout: 60, pollInterval: 0.05)
         let semaphore = DispatchSemaphore(value: 0)
         let probe = GateProbe(pollInterval: 0.05)
+        let primaryExp = expectation(description: "primary"), secondaryExp = expectation(description: "secondary")
+        let primaryOutcome = OutcomeBox(), secondaryOutcome = OutcomeBox()
+        let trace = WaiterTrace()
+        startWaiter(gate: gate, semaphore: semaphore, probe: probe,
+                    expectation: primaryExp, outcome: primaryOutcome)
+        guard waitUntil(timeout: 1.0, predicate: { probe.idleCount >= 1 }) else {
+            cancelAndWait(gate, primaryExp)
+            return
+        }
+        startWaiter(gate: gate, semaphore: semaphore, probe: probe,
+                    expectation: secondaryExp, outcome: secondaryOutcome, trace: trace)
+        guard waitUntilJoinedAsSecondary(trace, probe: probe) else {
+            cancelAndWait(gate, primaryExp, secondaryExp)
+            return
+        }
 
-        gate.cancel()
-        let outcome = invokeEnsure(gate, semaphore: semaphore, probe: probe)
+        gate.setParentConnected(false)
+        gate.setParentConnected(true)
+        wait(for: [primaryExp, secondaryExp], timeout: 2.0)
+        assertOutcome(primaryOutcome, .disconnected)
+        assertOutcome(secondaryOutcome, .disconnected)
 
-        XCTAssertEqual(outcome, .cancelled)
-        XCTAssertEqual(probe.idleCount, 0)
-        XCTAssertNil(gate.cachedPaths)
-        XCTAssertTrue(gate.isCancelled)
-        XCTAssertTrue(gate.hasTriggered, "cancel must not re-arm the gate")
+        semaphore.signal()
+        let retry = GateProbe(pollInterval: 0.05)
+        XCTAssertEqual(invokeEnsure(gate, semaphore: semaphore, probe: retry),
+                       .completed(GateProbe.defaultPaths))
+        XCTAssertEqual(retry.sendCount, 1)
+    }
+
+    func testDisconnectEndsAWaitNestedInThePrimarysIdle() {
+        // Pumping the run loop can run the data provider of the next file.
+        // Its wait must not rely on the primary, which cannot go on below it.
+        let gate = FileDownloadGate(timeout: 3, pollInterval: 0.02)
+        let semaphore = DispatchSemaphore(value: 0)
+        var nested: [FileDownloadWaitOutcome] = []
+        func ensure(idle: () -> Void) -> FileDownloadWaitOutcome {
+            gate.ensureDownloaded(
+                semaphore: semaphore, sendRequest: {}, isStillCurrent: { true },
+                renderedPayload: { nil }, idle: idle)
+        }
+        let started = Date()
+        var idleCount = 0
+        let outer = ensure(idle: {
+            idleCount += 1
+            guard idleCount == 1 else { return }
+            nested.append(ensure(idle: {
+                gate.setParentConnected(false)
+                // One that joins after the disconnect, with the parent back.
+                gate.setParentConnected(true)
+                nested.append(ensure(idle: { Thread.sleep(forTimeInterval: 0.02) }))
+            }))
+        })
+        XCTAssertEqual(nested, [.disconnected, .disconnected])
+        XCTAssertEqual(outer, .disconnected)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+    }
+
+    func testNoWaitWhileTheParentIsDisconnected() {
+        // The next file of the same paste asks after the first has failed.
+        let gate = FileDownloadGate(timeout: 0.5, pollInterval: 0.05)
+        gate.setParentConnected(false)
+        let probe = GateProbe(pollInterval: 0.05)
+        XCTAssertEqual(invokeEnsure(gate, semaphore: DispatchSemaphore(value: 0), probe: probe),
+                       .disconnected)
+        XCTAssertEqual(probe.sendCount, 0)
     }
 
     // MARK: - Rule 6: supersede stops the wait

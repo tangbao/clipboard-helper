@@ -244,6 +244,9 @@ final class FileTransferCoordinatorTests: XCTestCase {
     // MARK: - Server-side error chunk
 
     func testServerErrorChunkPropagatesErrorToCompletion() {
+        // Without a budget the first failure is final; see
+        // FileTransferRecoveryTests for the retries.
+        coordinator = FileTransferCoordinator(timing: FileTransferTiming(startBudget: 0))
         let destURL = tempDir.appendingPathComponent("err.bin")
         let exp = expectation(description: "completion")
 

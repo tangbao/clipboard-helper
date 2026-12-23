@@ -6,11 +6,18 @@ import SwiftProtobuf
 final class SocketServer {
     private let socketPath: String
     private var listenSocket: Int32 = -1
+    /// Guards `clientSocket` and `readSource`. The descriptor is closed on
+    /// `writeQueue` after `clientSocket` was cleared, so a send that found
+    /// itself current cannot end up writing to a reused descriptor.
+    private let clientLock = NSLock()
     private var clientSocket: Int32 = -1
     private var readSource: DispatchSourceRead?
     private let queue = DispatchQueue(label: "com.leviathan.clipboard-helper.socket", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "com.leviathan.clipboard-helper.socket.write", qos: .userInitiated)
-    private var readBuffer = Data()
+    private var frameReader = FrameReader()  // queue only
+    /// Big enough for a whole 256 KiB chunk frame. The macOS default is 8 KiB,
+    /// which costs a wakeup of both processes per 8 KiB sent.
+    private static let sendBufferSize: Int32 = 512 * 1024
 
     var onMessage: ((Leviathan_HelperMessage) -> Void)?
     var onClientConnected: (() -> Void)?
@@ -70,13 +77,13 @@ final class SocketServer {
     }
 
     func stop() {
-        readSource?.cancel()
+        clientLock.lock()
+        let source = readSource
         readSource = nil
+        disconnectLocked()
+        clientLock.unlock()
+        source?.cancel()  // its cancel handler closes the descriptor
 
-        if clientSocket >= 0 {
-            close(clientSocket)
-            clientSocket = -1
-        }
         if listenSocket >= 0 {
             close(listenSocket)
             listenSocket = -1
@@ -88,15 +95,21 @@ final class SocketServer {
     // MARK: - Send
 
     func send(_ message: Leviathan_HelperMessage) {
+        clientLock.lock()
+        let fd = clientSocket
+        clientLock.unlock()
+        guard fd >= 0 else { return }
+
         writeQueue.async { [weak self] in
-            guard let self = self, self.clientSocket >= 0 else { return }
+            guard let self = self, self.isCurrentClient(fd) else { return }
             do {
                 let data = try message.serializedData()
-                var length = UInt32(data.count).littleEndian
-                let header = Data(bytes: &length, count: 4)
-
-                self.writeAll(header)
-                self.writeAll(data)
+                let code = Self.writeFrame(data, to: fd)
+                guard code != 0 else { return }
+                Log.error("Write failed: \(code)")
+                // Part of a frame may be out: nothing sent after it could be
+                // understood. The read side then sees EOF and cleans up.
+                shutdown(fd, SHUT_RDWR)
             } catch {
                 Log.error("Failed to serialize message: \(error)")
             }
@@ -118,9 +131,14 @@ final class SocketServer {
             }
 
             Log.info("Client connected")
-            self.clientSocket = fd
-            self.readBuffer = Data()
-            self.startReading()
+            // A parent that goes away mid-send must not kill us by SIGPIPE.
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            var size = Self.sendBufferSize
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+
+            self.frameReader = FrameReader()
+            self.startReading(fd)
 
             DispatchQueue.main.async {
                 self.onClientConnected?()
@@ -128,19 +146,19 @@ final class SocketServer {
         }
     }
 
-    private func startReading() {
-        let source = DispatchSource.makeReadSource(fileDescriptor: clientSocket, queue: queue)
+    private func startReading(_ fd: Int32) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
 
         source.setEventHandler { [weak self] in
-            self?.handleReadEvent()
+            self?.handleReadEvent(fd)
         }
 
-        source.setCancelHandler { [weak self] in
+        source.setCancelHandler { [weak self, writeQueue] in
+            self?.forgetClient(fd)
+            // After every send that may still be using the descriptor.
+            writeQueue.async { close(fd) }
+
             guard let self = self else { return }
-            if self.clientSocket >= 0 {
-                close(self.clientSocket)
-                self.clientSocket = -1
-            }
             Log.info("Client disconnected")
             DispatchQueue.main.async {
                 self.onClientDisconnected?()
@@ -149,64 +167,128 @@ final class SocketServer {
             self.acceptConnection()
         }
 
-        self.readSource = source
+        clientLock.lock()
+        clientSocket = fd
+        readSource = source
+        clientLock.unlock()
         source.resume()
     }
 
-    private func handleReadEvent() {
-        var buf = [UInt8](repeating: 0, count: 65536)
-        let n = read(clientSocket, &buf, buf.count)
-
-        if n <= 0 {
-            readSource?.cancel()
-            return
-        }
-
-        readBuffer.append(contentsOf: buf[0..<n])
-        processFrames()
+    private func isCurrentClient(_ fd: Int32) -> Bool {
+        clientLock.lock()
+        defer { clientLock.unlock() }
+        return clientSocket == fd
     }
 
-    private func processFrames() {
-        while readBuffer.count >= 4 {
-            let length = readBuffer.withUnsafeBytes { ptr -> UInt32 in
-                ptr.load(as: UInt32.self).littleEndian
-            }
+    private func forgetClient(_ fd: Int32) {
+        clientLock.lock()
+        defer { clientLock.unlock() }
+        guard clientSocket == fd else { return }
+        disconnectLocked()
+        readSource = nil
+    }
 
-            // Sanity check: reject frames larger than 64MB
-            guard length <= 64 * 1024 * 1024 else {
-                Log.error("Frame too large: \(length) bytes, disconnecting")
-                readSource?.cancel()
+    /// Ends the connection at once, also for a send that is blocked on it.
+    private func disconnectLocked() {
+        guard clientSocket >= 0 else { return }
+        shutdown(clientSocket, SHUT_RDWR)
+        clientSocket = -1
+    }
+
+    private func cancelReading() {
+        clientLock.lock()
+        let source = readSource
+        clientLock.unlock()
+        source?.cancel()
+    }
+
+    private func handleReadEvent(_ fd: Int32) {
+        while true {
+            // MSG_DONTWAIT: the socket itself stays blocking for the writer.
+            let n = frameReader.fill { space, count in
+                let received = recv(fd, space, count, MSG_DONTWAIT)
+                return received < 0 ? -Int(errno) : received
+            }
+            if n == -Int(EINTR) { continue }
+            if n == -Int(EAGAIN) { return }
+            guard n > 0, processFrames() else {
+                cancelReading()
                 return
             }
+            // The rest of a frame usually follows at once; asking for it here
+            // saves a trip through the event queue per few KiB.
+            if frameReader.missingBytes == 0 { return }
+        }
+    }
 
-            let totalNeeded = 4 + Int(length)
-            guard readBuffer.count >= totalNeeded else {
-                return // Need more data
-            }
+    /// Returns false when the stream is corrupt.
+    private func processFrames() -> Bool {
+        defer { frameReader.reclaim() }
+        while true {
+            switch frameReader.next() {
+            case .needMoreData:
+                return true
 
-            let messageData = readBuffer.subdata(in: 4..<totalNeeded)
-            readBuffer = readBuffer.subdata(in: totalNeeded..<readBuffer.count)
+            case .tooLarge(let length):
+                Log.error("Frame too large: \(length) bytes, disconnecting")
+                return false
 
-            do {
-                let message = try Leviathan_HelperMessage(serializedBytes: messageData)
-                self.onMessage?(message)
-            } catch {
-                Log.error("Failed to parse message: \(error)")
+            case .frame(let body):
+                // Decoding copies what the message keeps, so `body` may be
+                // reused afterwards.
+                let bytes: Data
+                if let base = body.baseAddress {
+                    bytes = Data(bytesNoCopy: base, count: body.count, deallocator: .none)
+                } else {
+                    bytes = Data()
+                }
+                do {
+                    let message = try Leviathan_HelperMessage(serializedBytes: bytes)
+                    self.onMessage?(message)
+                } catch {
+                    Log.error("Failed to parse message: \(error)")
+                }
             }
         }
     }
 
-    private func writeAll(_ data: Data) {
-        data.withUnsafeBytes { ptr in
-            guard let baseAddress = ptr.baseAddress else { return }
-            var written = 0
-            while written < data.count {
-                let n = write(clientSocket, baseAddress + written, data.count - written)
-                if n <= 0 {
-                    Log.error("Write failed: \(errno)")
-                    return
+    /// Writes the length prefix and `payload` as one frame, whatever the
+    /// kernel accepts per call. Returns 0 or the errno of the failure.
+    private static func writeFrame(_ payload: Data, to fd: Int32) -> Int32 {
+        var length = UInt32(payload.count).littleEndian
+        return withUnsafeBytes(of: &length) { header in
+            payload.withUnsafeBytes { (body: UnsafeRawBufferPointer) -> Int32 in
+                var parts = [
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: header.baseAddress),
+                          iov_len: header.count),
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: body.baseAddress),
+                          iov_len: body.count),
+                ]
+                while let first = parts.first {
+                    if first.iov_len == 0 {
+                        parts.removeFirst()
+                        continue
+                    }
+                    let n = writev(fd, parts, Int32(parts.count))
+                    if n < 0 {
+                        let code = errno
+                        if code == EINTR { continue }
+                        return code
+                    }
+                    if n == 0 { return EPIPE }
+                    var left = n
+                    while left > 0, let front = parts.first {
+                        if left >= front.iov_len {
+                            left -= front.iov_len
+                            parts.removeFirst()
+                        } else {
+                            parts[0].iov_base = front.iov_base.advanced(by: left)
+                            parts[0].iov_len = front.iov_len - left
+                            left = 0
+                        }
+                    }
                 }
-                written += n
+                return 0
             }
         }
     }

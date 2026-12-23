@@ -46,6 +46,36 @@ Refer to platform-specific instructions:
 macos/ClipboardHelper --socket /tmp/clipboard-helper.sock [--mode server|client] [--verbose]
 ```
 
+#### Benchmark
+
+```bash
+make -C macos bench                              # every scenario, with timings
+make -C macos bench BENCH_ARGS="--filter file"   # some scenarios only
+make -C macos bench-smoke                        # each scenario once: contents only, no timing
+```
+
+`HelperBench` starts the real helper and plays the parent over its socket: serving
+copied files, socket framing and images. Downloads only start in the helper when a
+file promise is dropped somewhere, so those scenarios run the same sources in a
+small process of their own, `DownloadHost`. Every scenario checks the bytes it gets.
+
+Most scenarios need the clipboard. The run replaces its contents and puts them back
+at the end; quit leviathan, shen and clipboard managers first, or leave the
+clipboard alone with `--no-pasteboard`.
+
+To compare with another checkout, build its helper and a second `DownloadHost` from
+its sources; the rounds then alternate between both builds:
+
+```bash
+make -C ../old/macos build-release
+bash macos/Benchmarks/build.sh ../old/macos /tmp/bench-old
+make -C macos bench BENCH_ARGS="--baseline $PWD/../old/macos/.build/release/ClipboardHelper \
+  --baseline-download-host /tmp/bench-old/DownloadHost"
+```
+
+The code is in [macos/Benchmarks](macos/Benchmarks), a Swift package apart from the
+helper's.
+
 ### Windows
 ```bash
 windows/leviathan-clipboard-helper.exe --parent-pid <pid>

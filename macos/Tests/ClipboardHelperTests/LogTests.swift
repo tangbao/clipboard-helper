@@ -94,6 +94,24 @@ final class LogTests: XCTestCase {
         XCTAssertTrue(captured.isEmpty)
     }
 
+    func testDebugMessageIsNotBuiltWhenVerboseFalse() {
+        // Building the message is the expensive part on the per-chunk path.
+        Log.verbose = false
+        Log.writeSink = { _ in }
+        var built = 0
+        func message() -> String {
+            built += 1
+            return "trace"
+        }
+
+        Log.debug(message())
+        XCTAssertEqual(built, 0)
+
+        Log.verbose = true
+        Log.debug(message())
+        XCTAssertEqual(built, 1)
+    }
+
     func testDebugEmittedWhenVerboseTrue() {
         Log.verbose = true
         var captured: [Data] = []

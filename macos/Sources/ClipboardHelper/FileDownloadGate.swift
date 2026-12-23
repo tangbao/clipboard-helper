@@ -30,7 +30,13 @@ import Foundation
 // Failure semantics: a primary that times out or fails does not poison
 // the announcement.  It hands its outcome to the secondaries that were
 // waiting on it and re-arms the gate so the next caller becomes a fresh
-// primary (a new DATA_REQUEST).  Only `cancel()` sticks until `reset()`.
+// primary (a new DATA_REQUEST).  `cancel()` of a running wait sticks until
+// `reset()`: the callers for the other files of the same paste must not
+// start the download again.  With nobody waiting it does nothing, so it
+// cannot fail a later paste.
+//
+// While the parent is disconnected nothing can arrive: waits end and new
+// ones fail at once.
 //
 // Attempt identity: every primary is one "attempt", numbered by
 // `generation`.  Secondaries remember the attempt they joined; a failure
@@ -60,6 +66,8 @@ enum FileDownloadWaitOutcome: Equatable {
     /// an empty payload precisely when its own download failed or
     /// stalled, so "zero files" is a failure, never a successful paste.
     case failed(String)
+    /// The parent is not connected, or went away during the wait.
+    case disconnected
 }
 
 final class FileDownloadGate {
@@ -78,11 +86,19 @@ final class FileDownloadGate {
     private var paths: [String]?
     private var triggered = false
     private var cancelled = false
+    private var parentConnected = true
+    /// Tells waiters that the parent went away even if it is back by the
+    /// time they look.
+    private var disconnectCount = 0
+    /// `disconnectCount` when the current attempt sent its request. Its
+    /// secondaries compare with this too: one may join after the disconnect
+    /// but before the primary has noticed it.
+    private var attemptDisconnectCount = 0
     /// Most recent `noteProgress()` for the current announcement.
     private var lastProgressAt: Date?
     /// Attempt counter.  Bumped when a primary starts and on `reset()`.
     private var generation: UInt64 = 0
-    /// Outcome of the last primary that gave up (`.timedOut` / `.failed`)
+    /// Outcome of the last primary that gave up (timeout, failure, disconnect)
     /// together with the attempt it belonged to, handed to secondaries
     /// that joined that same attempt.  Cleared when a new primary starts
     /// and on `reset()`.
@@ -111,14 +127,34 @@ final class FileDownloadGate {
         condition.unlock()
     }
 
-    /// Flip the cancel flag and wake any secondary waiter.  The primary
-    /// waiter polls the flag between ticks; the caller is expected to also
-    /// signal the render semaphore so the primary sees it promptly.
+    /// Cancel the wait in progress, if there is one.  The waiters poll the
+    /// flag between ticks.
     func cancel() {
         condition.lock()
-        cancelled = true
-        condition.broadcast()
+        if triggered && paths == nil {
+            cancelled = true
+            condition.broadcast()
+        }
         condition.unlock()
+    }
+
+    func setParentConnected(_ connected: Bool) {
+        condition.lock()
+        parentConnected = connected
+        if !connected { disconnectCount += 1 }
+        condition.unlock()
+    }
+
+    var isParentConnected: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return parentConnected
+    }
+
+    private var hasDisconnectedSinceRequest: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return disconnectCount != attemptDisconnectCount
     }
 
     /// Record that the parent reported download progress for the current
@@ -153,6 +189,13 @@ final class FileDownloadGate {
         return triggered
     }
 
+    /// True while a primary caller waits for PROVIDE_DATA.
+    var isWaiting: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return triggered && paths == nil && !cancelled
+    }
+
     /// Current attempt number.  Exposed for tests; advances on every new
     /// primary and on `reset()`.
     var currentGeneration: UInt64 {
@@ -168,8 +211,7 @@ final class FileDownloadGate {
     ///
     /// - Parameters:
     ///   - semaphore: The render semaphore that `PasteboardManager.provideData`
-    ///     signals when PROVIDE_DATA arrives (and that `cancelFileDownload`
-    ///     pokes so the primary wakes early).
+    ///     signals when PROVIDE_DATA arrives.
     ///   - sendRequest: Sends DATA_REQUEST upstream.  Invoked exactly once
     ///     per attempt, by the primary caller, before it starts waiting.
     ///   - isStillCurrent: Whether the announcement this call was made for
@@ -194,11 +236,18 @@ final class FileDownloadGate {
             return .completed(paths)
         }
 
+        guard parentConnected || triggered else {
+            condition.unlock()
+            Log.warning("Not requesting files: the parent is not connected")
+            return .disconnected
+        }
+
         if !triggered {
             triggered = true
             lastFailure = nil
             generation &+= 1
             let attempt = generation
+            attemptDisconnectCount = disconnectCount
             condition.unlock()
             return primaryWait(attempt: attempt,
                                semaphore: semaphore,
@@ -235,17 +284,19 @@ final class FileDownloadGate {
         var completed = false
         var superseded = false
         var wasCancelled = false
-        while !completed && !superseded && !wasCancelled && !hasStalled(since: startedAt) {
+        var disconnected = false
+        while !completed && !superseded && !wasCancelled && !disconnected && !hasStalled(since: startedAt) {
             if isCancelled {
                 wasCancelled = true
             } else if semaphore.wait(timeout: .now()) == .success {
-                // Re-check cancellation: the signal might have been
-                // posted by cancelFileDownload (which also signals)
-                // rather than by genuine PROVIDE_DATA completion.
+                // Re-check cancellation: the parent answers a cancelled
+                // request too.
                 wasCancelled = isCancelled
                 completed = !wasCancelled
             } else if !isStillCurrent() || !isCurrentAttempt(attempt) {
                 superseded = true
+            } else if hasDisconnectedSinceRequest {
+                disconnected = true
             } else {
                 idle()
             }
@@ -286,6 +337,8 @@ final class FileDownloadGate {
         } else if superseded {
             outcome = .superseded
             Log.warning("File download abandoned: announcement superseded mid-flight")
+        } else if disconnected {
+            outcome = .disconnected
         } else {
             outcome = .timedOut
         }
@@ -294,6 +347,10 @@ final class FileDownloadGate {
             Log.error("File download failed: \(reason)")
             // Re-arm: hand the failure to the secondaries of this attempt
             // and let the next caller start a fresh attempt.
+            triggered = false
+            lastFailure = (outcome, attempt)
+        case .disconnected:
+            Log.warning("File download ended: the parent disconnected")
             triggered = false
             lastFailure = (outcome, attempt)
         case .timedOut:
@@ -323,6 +380,7 @@ final class FileDownloadGate {
             let current = generation
             let primaryGaveUp = !triggered
             let failure = lastFailure
+            let disconnected = disconnectCount != attemptDisconnectCount
             condition.unlock()
             if let published {
                 return .completed(published)
@@ -347,6 +405,12 @@ final class FileDownloadGate {
                 }
                 Log.warning("ensureFilesDownloaded (secondary): primary gave up (\(outcome))")
                 return outcome
+            }
+            if disconnected {
+                // The primary may be unable to tell us: when we were called
+                // from its `idle`, it only goes on after we return.
+                Log.warning("ensureFilesDownloaded (secondary): the parent disconnected")
+                return .disconnected
             }
             if !isStillCurrent() {
                 Log.warning("ensureFilesDownloaded (secondary): announcement superseded, exiting")

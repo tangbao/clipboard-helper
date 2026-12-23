@@ -221,7 +221,157 @@ final class SocketServerTests: XCTestCase {
         wait(for: [disconnectExp], timeout: 2.0)
     }
 
+    func testFramesSplitAcrossWritesAtEveryHeaderBoundary() throws {
+        try startServer()
+        let client = try connectClient()
+        defer { close(client) }
+
+        // Each write ends 1, 2, 3 … bytes into the next frame.
+        let timestamps = (0..<12).map { UInt64(1_780_000_000_000 + $0) }
+        var stream = Data()
+        var cuts: [Int] = []
+        for (i, timestamp) in timestamps.enumerated() {
+            cuts.append(stream.count + i)
+            stream.append(try framedBytes(for: makeReadyMessage(timestamp: timestamp)))
+        }
+        var sent = 0
+        for cut in cuts + [stream.count] where cut > sent {
+            XCTAssertTrue(writeAll(client, stream.subdata(in: sent..<cut)))
+            sent = cut
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        let received = waitForMessages(count: timestamps.count, timeout: 2.0)
+        XCTAssertEqual(received.map { $0.timestamp }, timestamps)
+    }
+
+    func testLargeFrameFollowedByManySmallOnes() throws {
+        try startServer()
+        let client = try connectClient()
+        defer { close(client) }
+
+        var big = Leviathan_HelperMessage()
+        big.type = .fileChunkData
+        let payload = TestHelpers.payload(byteCount: 3 * 1024 * 1024)
+        big.payload = .fileChunkData(TestHelpers.makeChunk(
+            transferID: "t", fileID: "f", offset: 0, data: payload))
+        var stream = try framedBytes(for: big)
+        for i in 1...2000 { stream.append(try framedBytes(for: makeReadyMessage(timestamp: UInt64(i)))) }
+        XCTAssertTrue(writeAll(client, stream))
+
+        let received = waitForMessages(count: 2001, timeout: 10.0)
+        XCTAssertEqual(received.count, 2001)
+        XCTAssertTrue(try XCTUnwrap(chunkData(received.first)).data == payload)
+        XCTAssertEqual(received.dropFirst().map { $0.timestamp }, (1...2000).map { UInt64($0) })
+    }
+
     // MARK: - Send path
+
+    private func chunkMessage(_ index: Int, byteCount: Int) -> Leviathan_HelperMessage {
+        var msg = Leviathan_HelperMessage()
+        msg.type = .fileChunkData
+        msg.payload = .fileChunkData(TestHelpers.makeChunk(
+            transferID: "t", fileID: "f", offset: UInt64(index),
+            data: Data(repeating: UInt8(index & 0xFF), count: byteCount)))
+        return msg
+    }
+
+    private func chunkData(_ message: Leviathan_HelperMessage?) -> Leviathan_HelperFileChunkData? {
+        guard case .fileChunkData(let chunk)? = message?.payload else { return nil }
+        return chunk
+    }
+
+    private func readFrame(_ fd: Int32) throws -> Leviathan_HelperMessage? {
+        var header = [UInt8](repeating: 0, count: 4)
+        guard readExact(fd: fd, into: &header, count: 4, timeout: 5.0) == 4 else { return nil }
+        let length = Int(header[0]) | Int(header[1]) << 8 | Int(header[2]) << 16 | Int(header[3]) << 24
+        guard length <= 64 * 1024 * 1024 else { return nil }
+        var body = [UInt8](repeating: 0, count: length)
+        guard readExact(fd: fd, into: &body, count: length, timeout: 5.0) == length else { return nil }
+        return try Leviathan_HelperMessage(serializedBytes: Data(body))
+    }
+
+    func testSlowReaderReceivesWholeFramesInOrder() throws {
+        server = SocketServer(socketPath: socketPath)
+        let connectedExp = expectation(description: "client accepted")
+        server.onClientConnected = { connectedExp.fulfill() }
+        try server.start()
+        let client = try connectClient()
+        defer { close(client) }
+        wait(for: [connectedExp], timeout: 2.0)
+
+        // Larger than any socket buffer, so every write is a partial one.
+        for i in 0..<4 { server.send(chunkMessage(i, byteCount: 2 * 1024 * 1024 + i)) }
+        server.send(makeReadyMessage(timestamp: 99))
+
+        for i in 0..<4 {
+            Thread.sleep(forTimeInterval: 0.05)
+            let chunk = try XCTUnwrap(chunkData(readFrame(client)))
+            XCTAssertEqual(chunk.offset, UInt64(i))
+            XCTAssertTrue(chunk.data == Data(repeating: UInt8(i), count: 2 * 1024 * 1024 + i))
+        }
+        XCTAssertEqual(try readFrame(client)?.timestamp, 99)
+    }
+
+    func testPeerClosingMidSendIsSurvivedAndTheNextClientStartsClean() throws {
+        server = SocketServer(socketPath: socketPath)
+        let connectedExp = expectation(description: "both clients accepted")
+        connectedExp.expectedFulfillmentCount = 2
+        let firstAccepted = expectation(description: "first client accepted")
+        let disconnectedExp = expectation(description: "first client gone")
+        var clients = 0
+        server.onClientConnected = {
+            clients += 1
+            if clients == 1 { firstAccepted.fulfill() }
+            connectedExp.fulfill()
+        }
+        server.onClientDisconnected = { disconnectedExp.fulfill() }
+        try server.start()
+
+        let first = try connectClient()
+        wait(for: [firstAccepted], timeout: 2.0)
+        for i in 0..<8 { server.send(chunkMessage(i, byteCount: 4 * 1024 * 1024)) }
+        var some = [UInt8](repeating: 0, count: 1000)
+        XCTAssertEqual(readExact(fd: first, into: &some, count: 1000, timeout: 2.0), 1000)
+        close(first)  // a SIGPIPE here would end the test process
+        wait(for: [disconnectedExp], timeout: 5.0)
+
+        let second = try connectClient()
+        defer { close(second) }
+        wait(for: [connectedExp], timeout: 5.0)
+        server.send(makeReadyMessage(timestamp: 7))
+        // Nothing meant for the first client may arrive here.
+        XCTAssertEqual(try readFrame(second)?.timestamp, 7)
+    }
+
+    func testCorruptStreamDisconnectsAPeerThatDoesNotRead() throws {
+        // The writer is blocked on this client when the bad frame arrives.
+        server = SocketServer(socketPath: socketPath)
+        let connectedExp = expectation(description: "connected")
+        let disconnectExp = expectation(description: "disconnected")
+        server.onClientConnected = { connectedExp.fulfill() }
+        server.onClientDisconnected = { disconnectExp.fulfill() }
+        try server.start()
+        let client = try connectClient()
+        defer { close(client) }
+        wait(for: [connectedExp], timeout: 2.0)
+
+        server.send(chunkMessage(0, byteCount: 8 * 1024 * 1024))
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertTrue(writeAll(client, Data([0xFF, 0xFF, 0xFF, 0xFF])))
+        wait(for: [disconnectExp], timeout: 5.0)
+
+        // The connection must really end, not just be forgotten.
+        var sink = [UInt8](repeating: 0, count: 65536)
+        var n = 1
+        var total = 0
+        while n > 0 {
+            n = Darwin.read(client, &sink, sink.count)
+            total += max(n, 0)
+        }
+        XCTAssertEqual(n, 0, "expected EOF, errno=\(errno)")
+        XCTAssertLessThan(total, 8 * 1024 * 1024, "the blocked send must be aborted, not finished")
+    }
 
     func testSendEmitsLengthPrefixedFrameToClient() throws {
         server = SocketServer(socketPath: socketPath)

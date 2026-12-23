@@ -1,4 +1,4 @@
-.PHONY: build build-release build-universal clean generate-proto test
+.PHONY: build build-release build-universal clean generate-proto test bench-build bench bench-smoke
 
 # Debug build
 build:
@@ -21,6 +21,19 @@ build-universal:
 		.build/arm64-apple-macosx/release/ClipboardHelper \
 		.build/x86_64-apple-macosx/release/ClipboardHelper \
 		-output .build/universal/ClipboardHelper
+
+# Benchmark tools, see "Benchmark" in the root README. A package of their own:
+# they never become part of the helper.
+bench-build: build-release
+	bash Benchmarks/build.sh
+
+# Measure this checkout. BENCH_ARGS="--filter file" etc. are passed on.
+bench: bench-build
+	.build/bench/HelperBench --helper .build/release/ClipboardHelper $(BENCH_ARGS)
+
+# Run every scenario once and check only the contents
+bench-smoke: bench-build
+	.build/bench/HelperBench --helper .build/release/ClipboardHelper --smoke $(BENCH_ARGS)
 
 # Generate Swift protobuf sources
 generate-proto:
