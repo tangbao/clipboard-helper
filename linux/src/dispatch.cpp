@@ -520,6 +520,15 @@ std::vector<std::uint8_t> Dispatcher::HandleFileChunkRequest(const std::uint8_t*
     const int fd = ::open(file->abs_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         const int err = errno;
+        if (req.offset != 0 && (err == ENOENT || err == ENOTDIR)) {
+            // Gone since the transfer began. Any other error may pass, and
+            // the receiver retries those.
+            {
+                std::lock_guard<std::mutex> g(files_mu_);
+                if (Transfer* t = FindTransfer(key)) t->changed = t->notified = true;
+            }
+            return changed("deleted or moved");
+        }
         return fail(std::string("open failed: ") + std::strerror(err));
     }
     struct stat st {};
