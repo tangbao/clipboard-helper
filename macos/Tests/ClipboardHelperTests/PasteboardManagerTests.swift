@@ -276,6 +276,92 @@ final class PasteboardManagerTests: XCTestCase {
         XCTAssertEqual(manager.activePromiseProviders.map(\.count), [2, 2])
     }
 
+    // MARK: - One announcement after another
+
+    private func announce(_ type: Leviathan_ClipboardContentType, hash: String) {
+        var announcement = Leviathan_ClipboardAnnouncement()
+        announcement.contentType = type
+        announcement.contentHash = hash
+        manager.announceDelayed(announcement)
+    }
+
+    private func pastedPNG(after earlier: () -> Void) throws {
+        let png = try makePNG()
+        let manager: PasteboardManager = self.manager
+        manager.onDataRequest = { _ in
+            DispatchQueue.global().async { manager.provideData(self.provided(hash: "img", png)) }
+        }
+        earlier()
+        announceImage(hash: "img")
+        manager.pasteboard(board, provideDataForType: .png)
+        XCTAssertEqual(board.data(forType: .png), png)
+    }
+
+    func testImageAnnouncedAfterFilesIsPasted() throws {
+        try pastedPNG(after: announceTwoFiles)
+    }
+
+    func testImageAnnouncedAfterAnImageIsPasted() throws {
+        try pastedPNG(after: { announceImage(hash: "earlier") })
+    }
+
+    func testFilesAnnouncedAfterTextArePasted() {
+        let manager: PasteboardManager = self.manager
+        manager.onDataRequest = { _ in
+            manager.provideData(self.provided(hash: "files", Data("/tmp/a\n/tmp/b".utf8)))
+        }
+        announce(.text, hash: "text")
+        announceTwoFiles()
+        XCTAssertNotNil(paste(0))
+    }
+
+    func testAnotherOwnerEndsTheAnnouncement() {
+        announceTwoFiles()
+        XCTAssertEqual(manager.activePromiseProviders.count, 1)
+        board.clearContents()
+        board.setString("mine", forType: .string)
+        _ = board.changeCount
+        spinMain(0.05)
+        XCTAssertTrue(manager.activePromiseProviders.isEmpty, "our files are gone from the pasteboard")
+        XCTAssertNil(paste(0))
+    }
+
+    func testFailedPasteIsPublishedAgainAndTheNextOneWorks() {
+        let manager: PasteboardManager = self.manager
+        var requests = 0
+        manager.onDataRequest = { _ in
+            requests += 1
+            // An empty answer is how the parent reports a failed download.
+            let payload = requests == 1 ? Data() : Data("/tmp/a\n/tmp/b".utf8)
+            manager.provideData(self.provided(hash: "files", payload))
+        }
+        announceTwoFiles()
+        let published = board.changeCount
+        XCTAssertNil(paste(0))
+        spinMain(0.2)
+        XCTAssertGreaterThan(board.changeCount, published)
+        XCTAssertNotNil(paste(0))
+        XCTAssertEqual(requests, 2)
+    }
+
+    func testRepublishKeepsTheFilesKnownToTheCoordinator() {
+        manager.cancelledPasteRepublishDelay = 0.05
+        let coordinator = FileTransferCoordinator()
+        manager.fileTransferCoordinator = coordinator
+        let manager: PasteboardManager = self.manager
+        manager.onDataRequest = { _ in
+            DispatchQueue.main.async { manager.cancelFileDownload(transferID: "") }
+        }
+        announceTwoFiles()
+        let published = board.changeCount
+        XCTAssertNil(paste(0))
+        spinMain(0.3)
+        XCTAssertGreaterThan(board.changeCount, published)
+        // The promise route looks the file up there.
+        XCTAssertNotNil(coordinator.fileMetadata(transferID: "tx", fileID: "0"))
+        XCTAssertNotNil(coordinator.fileMetadata(transferID: "tx", fileID: "1"))
+    }
+
     // MARK: - Files announced again
 
     func testSameFilesAnnouncedAgainKeepTheDownloadAndOthersEndIt() throws {

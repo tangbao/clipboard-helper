@@ -118,8 +118,9 @@ final class PasteboardManager: NSObject {
     private var publishedFilesChangeCount: Int?
     /// True while we replace the pasteboard's contents with an announcement
     /// of ours. The items we replace report the loss of the pasteboard like
-    /// any other owner, during that write; that must not take the new
-    /// announcement down with them. Main thread only.
+    /// any other owner; that must not take the new announcement down with
+    /// them. AppKit has been seen to report it during the write, which is
+    /// all this covers. Main thread only.
     private var isPublishingAnnouncement = false
 
     // Phase 2 (NSFilePromiseProvider dual-publish, see plan-mac-virtual-file-
@@ -329,9 +330,9 @@ final class PasteboardManager: NSObject {
 
         // declareTypes:owner: — macOS will call pasteboard:provideDataForType: when user pastes
         isPublishingAnnouncement = true
-        pasteboard.declareTypes(types, owner: self)
+        // Not read afterwards: that could take someone else's copy for ours.
+        lastChangeCount = pasteboard.declareTypes(types, owner: self)
         isPublishingAnnouncement = false
-        lastChangeCount = pasteboard.changeCount
 
         Log.info("Announced delayed: \(announcement.contentType) hash=\(announcement.contentHash)")
     }
