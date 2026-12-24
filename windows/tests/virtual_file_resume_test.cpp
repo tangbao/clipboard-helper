@@ -1070,6 +1070,29 @@ TEST(InLine, TheTimeIsNotChargedForACheckOfTheLinkEither) {
     EXPECT_EQ(attempts[0], attempts[1]);
 }
 
+TEST(InLine, TheTimeIsNotChargedForReadAheadEither) {
+    // After the link is lost the blocks already asked for are waited for first.
+    std::size_t attempts[2]{};
+    for (const bool in_line : {false, true}) {
+        FakePeer peer;
+        peer.can_start = true;
+        Paste  paste(peer, {8 * MiB});
+        Stream s = paste.Open(0);
+        ASSERT_EQ(ReadHr(s), S_OK);
+        std::size_t started = 0;
+        peer.on_request = [&](const Call& c) {
+            started += c.started;
+            return Reply{E_FAIL, 0, 0, in_line && c.started ? 15'000u : 0u};
+        };
+        HRESULT hr = S_OK;
+        for (int i = 0; i < 10 && hr == S_OK; ++i) hr = ReadHr(s);
+        EXPECT_EQ(hr, E_FAIL);
+        EXPECT_GT(started, 1u);
+        attempts[in_line] = peer.calls.size();
+    }
+    EXPECT_EQ(attempts[0], attempts[1]);
+}
+
 TEST(InLine, ItDoesNotMakeTheLinkLookSlow) {
     // A block that takes 3 s to arrive stops the read-ahead; one that waited
     // for its turn does not.

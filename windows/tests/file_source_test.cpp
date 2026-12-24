@@ -769,8 +769,18 @@ TEST_F(FileSourceTest, ARequestForNothingServesNothingAndIsNoProgress) {
     Report({a_});
     EXPECT_TRUE(Serves(Ask("t", 0, 0), Contents(1), 0, 0));
     EXPECT_TRUE(Serves(Ask("t", kChunk, 0), Contents(1), kChunk, 0));
+    // No byte of the first version went out, so none can be mixed with these.
     Write(a_, Contents(2), 2);
+    EXPECT_TRUE(Serves(Ask("t", 0), Contents(2), 0));
+}
+
+TEST_F(FileSourceTest, AChangeDuringTheFirstReadDoesNotHoldUpTheNextPaste) {
+    Report({a_});
+    ASSERT_TRUE(HookReadFile());
+    g_before_read = [this] { Write(a_, Contents(2), 2); };
     EXPECT_TRUE(Changed(Ask("t", 0)));
+    EXPECT_TRUE(Serves(Ask("t", 0), Contents(2), 0));
+    EXPECT_TRUE(Serves(Ask("t", kChunk), Contents(2), kChunk));
 }
 
 TEST_F(FileSourceTest, LargeRequestsAreServedWhole) {

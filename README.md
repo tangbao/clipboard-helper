@@ -18,6 +18,22 @@ Both implementations speak the same length-prefixed `HelperMessage` protobuf pro
 - **Schema**: [Proto/clipboard_helper.proto](Proto/clipboard_helper.proto).
 - **Transport**: macOS / Linux use AF_UNIX (`SOCK_STREAM`, mode 0600), Windows uses a Named Pipe.
 
+### File chunks and changed source files
+
+`FILE_CHUNK_REQUEST` is addressed by `(transfer_id, file_id, offset)` and may be
+repeated, which is how an interrupted transfer resumes. If the source file
+changes during a transfer, `FILE_CHUNK_DATA.error` contains the word
+`SOURCE_CHANGED`: the receiver cancels and does not retry. It is the only error
+text a receiver may interpret, and only as a whole word, because relays can put
+text in front of it. Any other error answers that one chunk.
+
+A changed file is accepted as a new version at offset 0 only when no byte of the
+old one went out, when that transfer is over (one paste got every byte, or was
+told `SOURCE_CHANGED` above offset 0), or when it asked for nothing for 60 s. A
+receiver that asks for offset 0 again discards what it has. Parents should derive
+`transfer_id` from path, size and modification time, so that an edited file
+copied again does not have to wait for the old transfer.
+
 ## Architecture
 
 ```

@@ -201,7 +201,9 @@ void FileSources::Forget(const Transfer& transfer) {
 }
 
 bool FileSources::Over(const Transfer& transfer, std::uint64_t now) const {
-    return transfer.Finished() || now - transfer.last_asked >= idle_ms_;
+    // Nothing served: the first read failed, or the file changed during it.
+    return transfer.served.empty() || transfer.Finished() ||
+           now - transfer.last_asked >= idle_ms_;
 }
 
 bool FileSources::Read(const std::string& transfer_id, const std::string& file_id,

@@ -702,6 +702,7 @@ private:
                 }
                 bool last = false;
                 const HRESULT hr = block.request->Wait(block.data, last);
+                outage.since += block.request->WaitedMs();
                 block.request.reset();
                 if (FAILED(hr) || block.data.empty()) {
                     it = blocks_.erase(it);
