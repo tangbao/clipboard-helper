@@ -117,11 +117,10 @@ final class PasteboardManager: NSObject {
     /// `lastChangeCount` it does not follow other writers.
     private var publishedFilesChangeCount: Int?
     /// True while we replace the pasteboard's contents with an announcement
-    /// of ours, and the `changeCount` that gave it. The items we replace
-    /// report the loss of the pasteboard like any other owner; that must
-    /// not take the new announcement down with them. Main thread only.
+    /// of ours. The items we replace report the loss of the pasteboard like
+    /// any other owner, during that write; that must not take the new
+    /// announcement down with them. Main thread only.
     private var isPublishingAnnouncement = false
-    private var announcedChangeCount: Int?
 
     // Phase 2 (NSFilePromiseProvider dual-publish, see plan-mac-virtual-file-
     // clipboard.md).
@@ -330,9 +329,8 @@ final class PasteboardManager: NSObject {
 
         // declareTypes:owner: — macOS will call pasteboard:provideDataForType: when user pastes
         isPublishingAnnouncement = true
-        let changeCount = pasteboard.declareTypes(types, owner: self)
+        pasteboard.declareTypes(types, owner: self)
         isPublishingAnnouncement = false
-        announcedChangeCount = changeCount
         lastChangeCount = pasteboard.changeCount
 
         Log.info("Announced delayed: \(announcement.contentType) hash=\(announcement.contentHash)")
@@ -482,7 +480,6 @@ final class PasteboardManager: NSObject {
             Log.warning("Announce files: the pasteboard did not take the items")
         }
         isPublishingAnnouncement = false
-        announcedChangeCount = changeCount
         lastChangeCount = changeCount
         publishedFilesChangeCount = changeCount
         activePromiseProviders = Array((activePromiseProviders + [providers]).suffix(2))
@@ -685,9 +682,9 @@ final class PasteboardManager: NSObject {
     }
 
     @objc func pasteboardChangedOwner(_ sender: NSPasteboard) {
-        // Told at once while we write, or later with our announcement still
-        // the newest thing on the pasteboard: it went to ourselves.
-        if isPublishingAnnouncement || sender.changeCount == announcedChangeCount {
+        // The pasteboard went to ourselves. Nothing here may ask the
+        // pasteboard anything: that delivers this very notification again.
+        if isPublishingAnnouncement {
             Log.info("Pasteboard ownership passed to our own new announcement")
             return
         }
