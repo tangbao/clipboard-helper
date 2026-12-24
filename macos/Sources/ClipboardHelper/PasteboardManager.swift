@@ -116,6 +116,12 @@ final class PasteboardManager: NSObject {
     /// `changeCount` of our own publication of files. Unlike
     /// `lastChangeCount` it does not follow other writers.
     private var publishedFilesChangeCount: Int?
+    /// True while we replace the pasteboard's contents with an announcement
+    /// of ours, and the `changeCount` that gave it. The items we replace
+    /// report the loss of the pasteboard like any other owner; that must
+    /// not take the new announcement down with them. Main thread only.
+    private var isPublishingAnnouncement = false
+    private var announcedChangeCount: Int?
 
     // Phase 2 (NSFilePromiseProvider dual-publish, see plan-mac-virtual-file-
     // clipboard.md).
@@ -323,7 +329,10 @@ final class PasteboardManager: NSObject {
         }
 
         // declareTypes:owner: — macOS will call pasteboard:provideDataForType: when user pastes
-        pasteboard.declareTypes(types, owner: self)
+        isPublishingAnnouncement = true
+        let changeCount = pasteboard.declareTypes(types, owner: self)
+        isPublishingAnnouncement = false
+        announcedChangeCount = changeCount
         lastChangeCount = pasteboard.changeCount
 
         Log.info("Announced delayed: \(announcement.contentType) hash=\(announcement.contentHash)")
@@ -467,10 +476,13 @@ final class PasteboardManager: NSObject {
         // The count only moves when the pasteboard changes hands, which
         // writeObjects does not do. Reading it afterwards could take someone
         // else's copy for ours.
+        isPublishingAnnouncement = true
         let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
         if !pasteboard.writeObjects(writings) {
             Log.warning("Announce files: the pasteboard did not take the items")
         }
+        isPublishingAnnouncement = false
+        announcedChangeCount = changeCount
         lastChangeCount = changeCount
         publishedFilesChangeCount = changeCount
         activePromiseProviders = Array((activePromiseProviders + [providers]).suffix(2))
@@ -673,6 +685,12 @@ final class PasteboardManager: NSObject {
     }
 
     @objc func pasteboardChangedOwner(_ sender: NSPasteboard) {
+        // Told at once while we write, or later with our announcement still
+        // the newest thing on the pasteboard: it went to ourselves.
+        if isPublishingAnnouncement || sender.changeCount == announcedChangeCount {
+            Log.info("Pasteboard ownership passed to our own new announcement")
+            return
+        }
         Log.info("Pasteboard ownership lost")
         stateLock.lock()
         pendingAnnouncement = nil
