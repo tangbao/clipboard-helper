@@ -119,6 +119,16 @@ void Touch(const std::string& path) {
     ::utimensat(AT_FDCWD, path.c_str(), times, 0);
 }
 
+// Makes opening `path` fail with ELOOP, also for root, until Restore().
+void Block(const std::string& path, const std::string& away) {
+    EXPECT_EQ(::rename(path.c_str(), away.c_str()), 0);
+    EXPECT_EQ(::symlink(path.c_str(), path.c_str()), 0);
+}
+void Restore(const std::string& path, const std::string& away) {
+    EXPECT_EQ(::unlink(path.c_str()), 0);
+    EXPECT_EQ(::rename(away.c_str(), path.c_str()), 0);
+}
+
 bool IsSourceChanged(const wt::Frame& f) {
     // The token is spelled out: it is part of the wire contract.
     return f.type == wt::kChunkData && f.error.rfind("SOURCE_CHANGED", 0) == 0 &&
@@ -608,14 +618,66 @@ TEST(DispatcherFiles, TemporaryOpenErrorFailsOnlyThatChunk) {
     ASSERT_TRUE(rig.NextFrame().ok);
     EXPECT_TRUE(rig.Chunk("t", "0", 0, 3000).data == content.substr(0, 3000));
 
-    ASSERT_EQ(::rename(a.c_str(), away.c_str()), 0);
+    Block(a, away);
     const auto c = rig.Chunk("t", "0", 3000, 3000);
     EXPECT_NE(c.error, std::string());
     EXPECT_FALSE(IsSourceChanged(c));  // may be retried
     EXPECT_TRUE(c.is_last);
 
-    ASSERT_EQ(::rename(away.c_str(), a.c_str()), 0);
+    Restore(a, away);
     EXPECT_TRUE(rig.Chunk("t", "0", 3000, 3000).data == content.substr(3000, 3000));
+}
+
+TEST(DispatcherFiles, DeletingTheFileDuringATransferCancelsIt) {
+    TempDir    td;
+    const auto dir = td.MakeDir("dir");
+    const auto a   = td.WriteFile("a", std::string(6000, 'o'));
+    const auto b   = td.WriteFile("dir/b", std::string(6000, 'o'));
+    Rig rig;
+    ASSERT_TRUE(rig.started && rig.Copy({a, b}));
+    EXPECT_EQ(rig.Chunk("t", "0", 0, 3000).error, std::string());
+    EXPECT_EQ(rig.Chunk("t", "1", 0, 3000).error, std::string());
+    ASSERT_EQ(::unlink(a.c_str()), 0);
+    ASSERT_EQ(::unlink(b.c_str()), 0);
+    ASSERT_EQ(::rmdir(dir.c_str()), 0);
+    td.WriteFile("dir", "a file now");  // ENOTDIR
+    for (const char* id : {"0", "1"}) {
+        const auto c = rig.Chunk("t", id, 3000, 3000);
+        EXPECT_TRUE(IsSourceChanged(c));
+        EXPECT_EQ(c.error, std::string("SOURCE_CHANGED: deleted or moved"));
+    }
+
+    // Back again, with the announced size: only a new start gets it.
+    td.WriteFile("a", std::string(6000, 'n'));
+    Touch(a);
+    EXPECT_TRUE(IsSourceChanged(rig.Chunk("t", "0", 3000, 3000)));
+    EXPECT_EQ(rig.Chunk("t", "0", 0, 3000).data, std::string(3000, 'n'));
+    EXPECT_EQ(rig.Chunk("t", "0", 3000, 3000).data, std::string(3000, 'n'));
+}
+
+// The answer alone settles it, without another request above offset 0.
+TEST(DispatcherFiles, PasteAfterADeletedFileIsBackIsServedAtOnce) {
+    TempDir    td;
+    const auto a = td.WriteFile("a", std::string(6000, 'o'));
+    Rig rig;
+    ASSERT_TRUE(rig.started && rig.Copy({a}));
+    EXPECT_EQ(rig.Chunk("t", "0", 0, 3000).error, std::string());
+    ASSERT_EQ(::unlink(a.c_str()), 0);
+    EXPECT_TRUE(IsSourceChanged(rig.Chunk("t", "0", 3000, 3000)));
+    td.WriteFile("a", std::string(6000, 'n'));
+    Touch(a);
+    EXPECT_EQ(rig.Chunk("t", "0", 0, 3000).data, std::string(3000, 'n'));
+}
+
+TEST(DispatcherFiles, StartingWithADeletedFileIsAnOrdinaryError) {
+    TempDir    td;
+    const auto a = td.WriteFile("a", std::string(6000, 'o'));
+    Rig rig;
+    ASSERT_TRUE(rig.started && rig.Copy({a}));
+    ASSERT_EQ(::unlink(a.c_str()), 0);
+    const auto c = rig.Chunk("t", "0", 0, 3000);
+    EXPECT_EQ(c.error.rfind("open failed", 0), std::size_t{0});
+    EXPECT_FALSE(IsSourceChanged(c));
 }
 
 TEST(DispatcherFiles, CopyingTheSameFilesAgainKeepsTheTransferGoing) {
@@ -940,9 +1002,9 @@ TEST(DispatcherFiles, IdleTransferMakesWayForTheEditedFile) {
     EXPECT_EQ(rig.Chunk("t", "0", 0, 3000).error, std::string());
     // A request that fails for another reason still counts as activity.
     rig.now += std::chrono::seconds(30);
-    ASSERT_EQ(::rename(a.c_str(), away.c_str()), 0);
+    Block(a, away);
     EXPECT_NE(rig.Chunk("t", "0", 3000, 3000).error, std::string());
-    ASSERT_EQ(::rename(away.c_str(), a.c_str()), 0);
+    Restore(a, away);
 
     EditInPlace(td, "a", 'n');
     rig.now += std::chrono::seconds(59);
